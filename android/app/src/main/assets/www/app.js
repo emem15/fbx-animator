@@ -4,13 +4,16 @@ import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { unzipSync, zipSync, strToU8 } from 'three/addons/libs/fflate.module.js';
 import { suggestJoints } from './rigmath.js';
-import { lerpKeys, slerpKeys, stepKey, put, showBetween, reduceKeys } from './clipmath.js';
+import { lerpKeys, slerpKeys, stepKey, put, showBetween, reduceKeys, mergeTrack } from './clipmath.js';
 import { parseFbxBytes, buildArmature } from './scenebuild.js';
-import { loadRapier, inflateMesh, autoMargin, simulate } from './physics.js';
+import { loadRapier, inflateMesh, autoMargin, simulateAsync } from './physics.js';
+import { runOnServer } from './physremote.js';
 import { normalizeKeys, cameraPoseAt, orbitKeys, renderLength, clipTime } from './camtrack.js';
 import { applyLinks, releaseAll, ownedCount, normalizeLink, addLink, removeLinkFrom, assertNoLoop, spliceKeys, worldToRel, relToWorld, decompose, activeLink, HOLD_EPS } from './parenting.js';
 import { normalizeCues, normalizeStyle, activeCue, drawCue, splitCue, shiftCues, toSRT } from './subtitles.js';
+import { decimateMesh, gather } from './decimate.js';
 import { resolveChannels, buildLipSync, envelopeFromSamples, voicedRange, VISEMES } from './lipsync.js';
+import { cleanAction, solveCharacter, objectKeys, expandPlacements, shotKeys, emotionKeys, findStops, cleanCustom, isLocomotion, BUILTIN_ACTIONS, SHOTS, EMOTIONS, FORMAT as PERF_FORMAT } from './director.js';
 import { RENDER_DEFAULTS, cleanSettings, setupLighting, applyLighting, liveBox as liveBoxIn, makeResolver, applyTrack, fitLens, clipToThree } from './engine.js';
 
 /* ------------------------------------------------------------------ helpers */
@@ -41,6 +44,16 @@ function engineArgs(a, name) {
   return b;
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Memory profile. Light mode is for phones with 1-3 GB of RAM (switched on by itself, or with the "Light mode" box in the Scenes tab):
+// textures are shrunk to 512 px, meshes over 40k triangles are simplified, morph normals are dropped, colliders are built only when needed,
+// and the 3D view is drawn only when something changes. It only affects the editor: final renders use the original FBX files at full quality.
+const MEM = (() => {
+  let pref = null; try { pref = localStorage.getItem('lightMode'); } catch { /* storage blocked */ }
+  const dm = Number(navigator.deviceMemory) || 4; const light = pref === 'on' ? true : pref === 'off' ? false : dm <= 3;
+  return { low: light, light, pref, maxTex: light ? 512 : 2048, maxTris: light ? 40000 : Infinity, pr: light ? 1 : Math.min(window.devicePixelRatio || 1, 2), minFrameMs: light ? 40 : 0, saveMs: light ? 2500 : 1200, gap: light ? 60 : 0 };
+})();
+let drawUntil = 0, lastDraw = 0; const kick = (ms = 800) => { drawUntil = Math.max(drawUntil, performance.now() + ms); }; // light mode: ask for a few redraws
+let busyCmds = 0, assetLoads = 0; // commands from Claude / FBX loads in progress: autosave waits for them
 
 let toastTimer;
 function toast(msg) {
@@ -53,8 +66,8 @@ window.addEventListener('unhandledrejection', (e) => toast('Error: ' + (e.reason
 
 /* ------------------------------------------------------------------ 3D scene */
 const canvas = $('#c'), view = $('#view');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: !MEM.low, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(MEM.pr);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x15171b);
 const lights = setupLighting(scene); // the same light rig the GitHub render uses
@@ -97,7 +110,7 @@ const helpers = [];         // skeleton line helpers
 let selected = null;
 const shells = new Map(); // object name -> {mesh}: the transparent collider shells (physics)
 const colData = new Map(); // object name -> inflated shape data used by the simulation
-let showCol = true;
+let showCol = !MEM.low; { const sc = document.getElementById('showcol'); if (sc) sc.checked = showCol; } // colliders are drawn by default, except on low-memory phones
 
 function uniq(base) { let k = base, i = 2; while (used.has(k)) k = `${base}_${i++}`; used.add(k); return k; }
 function register(obj, saved) { // saved = node names from a scene recipe (same traversal order): reuse them so saved tracks still bind
@@ -120,7 +133,7 @@ function restPose() {
 }
 
 function clearScene() {
-  releaseAll(); disposeAllShells();
+  releaseAll(); disposeAllShells(); perfPlans.clear();
   tc.detach(); selected = null;
   [...root.children].forEach((c) => root.remove(c));
   helpers.splice(0).forEach((h) => scene.remove(h));
@@ -175,12 +188,52 @@ const extract = async (path) => {
 async function textureMap(e) {
   const map = {};
   for (const t of texFiles.filter((x) => x.cat === e.cat)) {
-    if (!texCache.has(t.path)) texCache.set(t.path, URL.createObjectURL(new Blob([await extract(t.path)])) + '#' + t.base);
+    if (!texCache.has(t.path)) texCache.set(t.path, source === 'folder' ? '/project/' + t.path.split('/').map(encodeURIComponent).join('/') + '#' + t.base : URL.createObjectURL(new Blob([await extract(t.path)])) + '#' + t.base); // folder files are read straight from disk, not held in memory
     map[t.base.toLowerCase()] = texCache.get(t.path);
   }
   return map;
 }
-async function parseFbx(e) { return parseFbxBytes(await extract(e.path), e.path.split('/').pop(), await textureMap(e)); }
+/** Light mode: simplify heavy meshes and drop what only costs memory. Skinning and blend shapes keep working (see decimate.js). */
+function lightenObject(obj) {
+  const done = []; 
+  obj.traverse((m) => {
+    if (!m.isMesh || !m.geometry) return;
+    const g = m.geometry; const pos = g.attributes.position; if (!pos || pos.isInterleavedBufferAttribute) return;
+    if (g.morphAttributes && g.morphAttributes.normal) delete g.morphAttributes.normal; // only used for shading of blend shapes
+    const tris = (g.index ? g.index.count : pos.count) / 3; if (tris <= MEM.maxTris) return;
+    try {
+      const uv = g.attributes.uv && !g.attributes.uv.isInterleavedBufferAttribute ? g.attributes.uv.array : null;
+      const r = decimateMesh({ position: pos.array, uv: uv && g.attributes.uv.itemSize === 2 ? uv : null, index: g.index ? g.index.array : null, groups: g.groups, targetVerts: Math.round(MEM.maxTris / 2) });
+      if (!r) return;
+      for (const [k, a] of Object.entries(g.attributes)) { if (a.isInterleavedBufferAttribute) throw new Error('interleaved ' + k); }
+      for (const [k, a] of Object.entries(g.attributes)) g.setAttribute(k, new THREE.BufferAttribute(gather(a.array, a.itemSize, r.vertexSource), a.itemSize, a.normalized));
+      for (const [k, list] of Object.entries(g.morphAttributes || {})) g.morphAttributes[k] = list.map((a) => new THREE.BufferAttribute(gather(a.array, a.itemSize, r.vertexSource), a.itemSize, a.normalized));
+      g.setIndex(new THREE.BufferAttribute(r.index, 1)); g.clearGroups(); if (r.groups.length > 1 || (g.groups && g.groups.length)) r.groups.forEach((x) => g.addGroup(x.start, x.count, x.materialIndex));
+      g.computeBoundingBox(); g.computeBoundingSphere(); done.push(`${m.name || 'mesh'} ${Math.round(tris / 1000)}k→${Math.round(r.triangles / 1000)}k`);
+    } catch (err) { log('light mode: kept ' + (m.name || 'mesh') + ' as is (' + err.message + ')'); }
+  });
+  if (done.length) log('light mode simplified: ' + done.join(', '));
+}
+/** Big textures are the main RAM cost of an FBX (a 4096x4096 map is 64 MB). Shrink them to the profile's limit before they reach the GPU. */
+function shrinkTextures(obj) {
+  const seen = new Set();
+  obj.traverse((m) => {
+    if (!m.isMesh) return;
+    for (const mat of [].concat(m.material || [])) for (const k in mat) {
+      const t = mat[k]; if (!t || !t.isTexture || seen.has(t)) continue; seen.add(t);
+      const im = t.image; if (!im || !im.width || !(im instanceof HTMLImageElement || im instanceof HTMLCanvasElement || (typeof ImageBitmap !== 'undefined' && im instanceof ImageBitmap))) continue;
+      const big = Math.max(im.width, im.height); if (big <= MEM.maxTex) continue;
+      try {
+        const k2 = MEM.maxTex / big; const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(im.width * k2)); c.height = Math.max(1, Math.round(im.height * k2));
+        c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); t.image = c; t.needsUpdate = true;
+      } catch { /* keep the original */ }
+    }
+  });
+}
+async function parseFbx(e) {
+  const src = source === 'folder' ? '/project/' + e.path.split('/').map(encodeURIComponent).join('/') : await extract(e.path);
+  const o = await parseFbxBytes(src, e.path.split('/').pop(), await textureMap(e)); shrinkTextures(o); if (MEM.light) lightenObject(o); return o;
+}
 
 function convertClip(ac, mapName) {
   const c = { name: ac.name, duration: ac.duration, fps: 30, loop: true, tracks: {} };
@@ -204,7 +257,15 @@ function importEmbedded(obj, map) {
   return out;
 }
 
-async function addAsset(path, savedNames) {
+// FBX loads run one at a time (two parses at once would double the peak memory), and autosave waits for them.
+let assetChain = Promise.resolve();
+function addAsset(path, savedNames) {
+  assetLoads++;
+  const run = assetChain.then(() => addAssetNow(path, savedNames)).finally(() => { assetLoads--; kick(1500); });
+  assetChain = run.catch(() => {});
+  return run;
+}
+async function addAssetNow(path, savedNames) {
   const e = lib.find((x) => x.path === path); if (!e) throw new Error('Not in the library: ' + path);
   if (e.kind === 'animation') return loadAnimSource(e);
   if (e.node && nodes.has(e.node)) return { name: e.node, already_in_scene: true };
@@ -219,7 +280,7 @@ async function addAsset(path, savedNames) {
   root.add(obj); e.node = obj.name;
   const imported = importEmbedded(obj, map);
   refresh(); if (first) frameAll(); syncAnimUI();
-  try { buildShell(obj); } catch (err) { log('collider failed for ' + obj.name + ': ' + err.message); }
+  if (!MEM.low) { try { buildShell(obj); } catch (err) { log('collider failed for ' + obj.name + ': ' + err.message); } } // low-memory phones build colliders only when needed
   const morphs = []; obj.traverse((o) => { if (o.morphTargetDictionary && !morphs.length) morphs.push(...Object.keys(o.morphTargetDictionary)); });
   return { name: obj.name, kind: e.kind, rigged: hasRig(obj), embedded_clips: imported, morph_targets: morphs.length };
 }
@@ -236,7 +297,7 @@ function removeAsset(name) {
     const h = helperFor.get(r.armature); if (h) { scene.remove(h); helpers.splice(helpers.indexOf(h), 1); helperFor.delete(r.armature); }
     rigs.splice(ri, 1); rigJoints.delete(name);
   }
-  drop(o); disposeShell(name); delete scn.physics[name];
+  drop(o); disposeShell(name); delete scn.physics[name]; dropPerf(name);
   const e = lib.find((x) => x.node === name); if (e) e.node = null;
   tc.detach(); selected = null; refresh(); syncAnimUI();
 }
@@ -257,7 +318,7 @@ async function addMany(entries, report) {
   for (const [i, e] of entries.entries()) {
     if (report) setStatus(`Loading ${i + 1}/${entries.length}: ${e.name}`);
     try { results.push(await addAsset(e.path)); } catch (err) { results.push({ name: e.name, error: err.message }); }
-    await sleep(0);
+    await sleep(MEM.gap); // let the UI and the garbage collector breathe between files
   }
   if (first) frameAll();
   setStatus(`${root.children.length} object${root.children.length === 1 ? '' : 's'} in scene`);
@@ -276,10 +337,19 @@ async function loadAnimSource(e) {
 }
 async function findClipSource(clip, source) {
   const anims = lib.filter((x) => x.kind === 'animation');
+  const norm = (n) => String(n || '').toLowerCase().replace(/\.fbx$/, '').replace(/^anim_/, '');
+  const want = norm(clip);
+  const named = anims.filter((x) => norm(x.name) === want || norm(String(x.path || '').split('/').pop()) === want);
   const cands = source
     ? anims.filter((x) => x.name.toLowerCase() === String(source).toLowerCase() || x.path === source)
-    : [...anims.filter((x) => x.name === `anim_${clip}`), ...anims.filter((x) => /allclips/i.test(x.name))];
-  for (const e of cands) { await loadAnimSource(e); const ac = animSrc.get(e.path).clips.find((c) => c.name === clip); if (ac) return { ac, s: animSrc.get(e.path) }; }
+    : [...named, ...anims.filter((x) => /allclips/i.test(x.name) && !named.includes(x))];
+  for (const e of cands) {
+    await loadAnimSource(e); const sc = animSrc.get(e.path);
+    let ac = sc.clips.find((c) => c.name === clip) || sc.clips.find((c) => norm(c.name) === want);
+    // a single-clip file named after the clip: its internal take may be called anything ("Take 001", "mixamo.com", ...)
+    if (!ac && named.includes(e) && sc.clips.length) ac = sc.clips.slice().sort((a, b) => b.duration - a.duration)[0];
+    if (ac) return { ac, s: sc };
+  }
   throw new Error(`Clip "${clip}" not found. Call list_animations for the available clips.`);
 }
 async function listAnimations() {
@@ -297,13 +367,33 @@ async function applyClip(a) {
   const conv = convertClip(ac, (n) => std.get(n));
   const name = san(a.as || a.clip);
   const c = clips[name] ?? (clips[name] = { name, duration: 0, fps: 30, loop: true, tracks: {} });
+  // Chaining: start (seconds in the target clip), blend, mode merge|replace, speed, carry_position. Without start/mode/speed it is the old behaviour:
+  // the clip's own times, replacing the animated bones' tracks from t=0.
+  const chained = a.start != null || a.mode != null || a.speed != null || a.blend != null;
+  const notes = [];
+  let start = Number(a.start ?? 0); if (!(start >= 0)) { notes.push(`start ${a.start} is not valid, using 0`); start = 0; }
+  let speed = Number(a.speed ?? 1); if (!(speed > 0)) { notes.push(`speed ${a.speed} is not valid, using 1`); speed = 1; } else if (speed < 0.1 || speed > 4) { speed = Math.min(4, Math.max(0.1, speed)); notes.push(`speed limited to ${speed}`); }
+  let blend = Number(a.blend ?? 0.2); if (!(blend >= 0)) { notes.push(`blend ${a.blend} is not valid, using 0`); blend = 0; }
+  if (blend > start && start > 0) { notes.push(`blend ${blend} is longer than start ${start}, using ${start}`); blend = start; }
+  const mode = a.mode === 'replace' ? 'replace' : a.mode === 'merge' || a.start != null ? 'merge' : 'replace';
+  const end = start + ac.duration / speed;
+  let carried = false;
   for (const [node, tr] of Object.entries(conv.tracks)) {
-    if (node === hipsName) tr.p = tr.p.map(([t, x, y, z]) => [t, tRest[0] + (x - sRest[0]) * ratio, tRest[1] + (y - sRest[1]) * ratio, tRest[2] + (z - sRest[2]) * ratio]);
-    c.tracks[node] = { p: tr.p, q: tr.q, s: [], v: [], m: {} };
+    const isHips = node === hipsName;
+    if (isHips && tr.p.length) { const f0 = tr.p[0]; tr.p = tr.p.map(([t, x, y, z]) => [t, tRest[0] + ((a.in_place ? f0[1] : x) - sRest[0]) * ratio, tRest[1] + (y - sRest[1]) * ratio, tRest[2] + ((a.in_place ? f0[3] : z) - sRest[2]) * ratio]); } // in_place: the object carries the travel, so the hips stay over the same spot
+    if (!chained) { c.tracks[node] = { p: tr.p, q: tr.q, s: [], v: [], m: {} }; continue; }
+    const old = c.tracks[node] && mode === 'merge' ? c.tracks[node] : null;
+    const r = rest.get(node) || { p: [0, 0, 0], q: [0, 0, 0, 1], s: [1, 1, 1] };
+    if (isHips && a.carry_position && tr.p.length) { // continue from where the hips are, not from the clip's own starting spot (X and Z only; height stays the clip's)
+      const cur = old && old.p.length ? lerpKeys(old.p, start) : r.p; const f = tr.p[0];
+      const dx = cur[0] - f[1], dz = cur[2] - f[3]; tr.p = tr.p.map(([t, x, y, z]) => [t, x + dx, y, z + dz]); carried = true;
+    }
+    const keep = old || { p: [], q: [], s: [], v: [], m: {} };
+    c.tracks[node] = { p: tr.p.length ? mergeTrack(keep.p, tr.p, { start, speed, blend, end, rest: r.p }) : keep.p, q: tr.q.length ? mergeTrack(keep.q, tr.q, { start, speed, blend, end, isQuat: true, rest: r.q }) : keep.q, s: keep.s, v: keep.v, m: keep.m };
   }
-  c.duration = Math.max(c.duration, ac.duration);
+  c.duration = Math.max(c.duration, chained ? end : ac.duration);
   activeClip = name; syncAnimUI(); seek(0, c);
-  return { clip: name, character: rig.object, bones_animated: Object.keys(conv.tracks).length, duration: +c.duration.toFixed(3) };
+  return { clip: name, character: rig.object, ...(chained ? { start: +start.toFixed(3), end: +end.toFixed(3), blend: +blend.toFixed(3), mode, speed, ...(carried ? { carry_position: true } : {}) } : {}), bones_animated: Object.keys(conv.tracks).length, duration: +c.duration.toFixed(3), loop: c.loop, ...(notes.length ? { notes } : {}) };
 }
 function characterOf(o) {
   while (o && o.parent && o.parent !== root) o = o.parent;
@@ -586,7 +676,7 @@ function createArmature(objName, joints, saved) { // saved = {armature, bones:{s
   rigJoints.set(objName, { joints: jw, at: { p: obj.position.toArray(), q: obj.quaternion.toArray(), s: obj.scale.toArray() } });
   rigs.push({ id, object: objName, armature: armature.name, bones: list.map((r) => ({ node: r.bone.name, standard: r.std, parent: r.parent ? byStd.get(r.parent).bone.name : null })) });
   refresh();
-  try { buildShell(obj); } catch (err) { log('collider failed for ' + obj.name + ': ' + err.message); } // the collider now follows the bones
+  if (!MEM.low || colData.has(obj.name)) { try { buildShell(obj); } catch (err) { log('collider failed for ' + obj.name + ': ' + err.message); } } // the collider now follows the bones
   return { armature: armature.name, bones: list.map((r) => r.bone.name), skinned_meshes: res.skinned, weighting: 'automatic, nearest bone segment (up to 4 influences per vertex); face morph targets kept' };
 }
 $('#skel').addEventListener('change', (e) => helpers.forEach((h) => { h.visible = e.target.checked; }));
@@ -746,7 +836,8 @@ $('#exportbtn').addEventListener('click', () => exportZip().then((r) => r && toa
 // Projects saved by older versions (animations/<Object>.anim.json, one global camera.json) still open as one scene.
 const native = () => (window.Android && window.Android.writeProjectFile ? window.Android : null);
 let proj = null; // {name, root, group (current scene), scenes:[names], last, written, loaded, trackOwner, restoring, timer, needsName}
-const newScn = () => ({ audio: [], physics: {}, world: {}, baked: false, stale: false, links: [], subs: [] }); // per-scene extras saved in scene.json
+const newPerf = () => ({ clip: null, chars: {}, camTimes: [], seq: 0, pending: false, collisions: true, report: null });
+const newScn = () => ({ audio: [], physics: {}, world: {}, baked: false, stale: false, links: [], subs: [], perf: newPerf() }); // per-scene extras saved in scene.json
 let scn = newScn();
 const audioFiles = new Map(); // audio pack: file name -> {size, mem?: Uint8Array (when there is no project folder)}
 const AUDIO_RE = /\.(wav|mp3|ogg|m4a|aac|flac|opus)$/i;
@@ -853,12 +944,19 @@ function saveProject() {
   const stamp = new Date().toISOString();
   let wrote = 0;
   if (proj.group) {
-    const scene = { format: 'fbx-animator-scene/1', name: proj.group, duration: +renderDuration().toFixed(3), settings: sceneSettings(), camera: camRaw, objects: sceneObjects(), audio: scn.audio, links: scn.links, subtitles: { cues: scn.subs }, physics: { world: scn.world, baked: scn.baked, stale: scn.stale }, saved: stamp };
+    const scene = { format: 'fbx-animator-scene/1', name: proj.group, duration: +renderDuration().toFixed(3), settings: sceneSettings(), camera: camRaw, objects: sceneObjects(), audio: scn.audio, links: scn.links, subtitles: { cues: scn.subs }, physics: { world: scn.world, baked: scn.baked, stale: scn.stale }, performance: { clip: scn.perf.clip, camTimes: scn.perf.camTimes, seq: scn.perf.seq, collisions: scn.perf.collisions }, saved: stamp };
     if (writeIf(`${sceneDir()}/scene.json`, scene)) wrote++;
   } else {
     const camText = JSON.stringify({ format: 'fbx-animator-camera/1', settings: rcfg, keys: camRaw }); // older projects keep one global camera file
     if ((camRaw.length || proj.camLast) && camText !== proj.camLast && n.writeProjectFile('animations/camera.json', camText) === 'ok') proj.camLast = camText;
   }
+  proj.perfFiles ??= new Map(); // per-character performance files: <scene>/<Character>.perf.json
+  for (const [cn, C] of Object.entries(scn.perf.chars)) {
+    const rel = `${sceneDir()}/${san(cn)}.perf.json`; const old = proj.perfFiles.get(cn);
+    if (old && old !== rel) { n.deleteProjectFile(old); proj.last.delete(old); }
+    if (C.blocks.length || Object.keys(C.custom).length) { if (writeIf(rel, perfFile(cn))) wrote++; proj.perfFiles.set(cn, rel); }
+  }
+  for (const [cn, rel] of [...proj.perfFiles]) if (!scn.perf.chars[cn] || !(scn.perf.chars[cn].blocks.length || Object.keys(scn.perf.chars[cn].custom).length)) { n.deleteProjectFile(rel); proj.last.delete(rel); proj.perfFiles.delete(cn); }
   const by = collectByObject();
   const names = [...by.keys()].sort();
   proj.needsName = names.length > 1 && !proj.group; // two or more animated objects but no scene yet: Claude must name the scene
@@ -879,7 +977,15 @@ function saveProject() {
   if (wrote) { setProjLabel('saved ' + new Date().toLocaleTimeString()); syncScenesUI(); }
 }
 let saveTimer = 0;
-const saveSoon = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => { try { saveProject(); } catch (err) { log('save failed: ' + err.message); } }, 500); };
+const saveSoon = () => {
+  clearTimeout(saveTimer);
+  const attempt = () => { // never save while Claude's commands, an FBX load or a scene restore are running
+    if (busyCmds > 0 || assetLoads > 0 || (proj && proj.restoring)) { saveTimer = setTimeout(attempt, 1500); return; }
+    if (scn.perf && scn.perf.pending) { queuePerfFlush(); return; } // apply the planned actions first so the saved keys are the real ones
+    try { saveProject(); } catch (err) { log('save failed: ' + err.message); }
+  };
+  saveTimer = setTimeout(attempt, MEM.saveMs);
+};
 const markDirty = () => { if (scn.baked) scn.stale = true; saveSoon(); }; // an edit after a physics bake means the bake is out of date
 
 /* ---- scene name / scenes ---- */
@@ -1005,6 +1111,7 @@ async function restoreScene(name) {
       rcfg = cleanSettings({ ...(sj.settings || {}), width: rcfg.width, height: rcfg.height, fps: rcfg.fps }, RENDER_DEFAULTS);
       camRaw = Array.isArray(sj.camera) ? sj.camera : []; camKeys = camRaw.length ? normalizeKeys(camRaw) : [];
       scn = { ...newScn(), audio: Array.isArray(sj.audio) ? sj.audio : [], links: cleanLinks(sj.links), subs: cleanSubs(sj.subtitles && sj.subtitles.cues), physics: {}, world: (sj.physics && sj.physics.world) || {}, baked: !!(sj.physics && sj.physics.baked), stale: !!(sj.physics && sj.physics.stale) };
+      if (sj.performance) { scn.perf.clip = sj.performance.clip || null; scn.perf.camTimes = Array.isArray(sj.performance.camTimes) ? sj.performance.camTimes : []; scn.perf.seq = +sj.performance.seq || 0; scn.perf.collisions = sj.performance.collisions !== false; }
       lightsFor();
     } else if (!name) {
       const d = readJson('animations/camera.json');
@@ -1047,7 +1154,10 @@ async function restoreScene(name) {
         else if (d && Array.isArray(d.rig) && d.rig.length && !hasRig(o)) createArmature(o.name, d.rig);
         if (rec && rec.physics) { scn.physics[o.name] = rec.physics; if (rec.physics.collider === false || rec.physics.margin != null) { try { buildShell(o); } catch { /* shell is optional */ } } }
       } catch (err) { notes.push(`${oname}: ${err.message}`); }
+      await sleep(MEM.gap + 20);
     }
+    const perfRe = new RegExp('^' + dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/[^/]+\\.perf\\.json$', 'i'); proj.perfFiles = new Map();
+    for (const f of files) if (perfRe.test(f.path)) { const d = readJson(f.path); if (d && nodes.has(d.character) && loadPerfFile(d)) proj.perfFiles.set(d.character, f.path); }
     activeClip = (sj && sj.settings && sj.settings.clip && clips[sj.settings.clip] ? sj.settings.clip : null) || Object.keys(clips)[0] || null;
     syncAnimUI(); refresh(); if (activeClip) seek(0); else root.updateMatrixWorld(true);
     if (order.length || name) toast(notes.length ? 'Restored with problems: ' + notes.join('; ') : name ? `Scene "${name}" opened (${order.length} object${order.length === 1 ? '' : 's'}).` : `Restored ${order.length} animated object${order.length === 1 ? '' : 's'}.`);
@@ -1279,9 +1389,9 @@ async function relayApi(path, opt = {}) {
   if (!r.ok || j.ok === false) throw new Error(j.error || `Relay said ${r.status}`);
   return j;
 }
-function putWithProgress(url, blob, onProgress) {
+function putWithProgress(url, blob, onProgress, type = 'application/zip') {
   return new Promise((resolve, reject) => {
-    const x = new XMLHttpRequest(); x.open('PUT', url); x.setRequestHeader('Content-Type', 'application/zip');
+    const x = new XMLHttpRequest(); x.open('PUT', url); x.setRequestHeader('Content-Type', type);
     x.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
     x.onload = () => (x.status >= 200 && x.status < 300 ? resolve() : reject(new Error(`Upload to the bucket failed (${x.status}). If this is a CORS error, see docs/relay-storage.md.`)));
     x.onerror = () => reject(new Error('Upload to the bucket failed (network or CORS). See docs/relay-storage.md.')); x.send(blob);
@@ -1615,7 +1725,7 @@ function syncShells() {
     }
   }
 }
-$('#showcol').addEventListener('change', (e) => { showCol = e.target.checked; shells.forEach((s) => s.items.forEach((it) => { it.mesh.visible = showCol; })); });
+$('#showcol').addEventListener('change', (e) => { showCol = e.target.checked; if (showCol && MEM.low) ensureShells(); shells.forEach((s) => s.items.forEach((it) => { it.mesh.visible = showCol; })); });
 
 /* --- effective settings */
 const ownedTracks = (name) => {
@@ -1648,48 +1758,125 @@ function unitsPerMeter() {
 }
 
 /* --- the simulation */
+let lastSim = null;
+/** Held object -> its box in its own frame (half sizes in scene units, centre in local coordinates) so it can be one more piece of its carrier's body. */
+function heldPart(o, margin) {
+  o.updateWorldMatrix(true, false); const inv = o.matrixWorld.clone().invert(); const box = new THREE.Box3(), tmp = new THREE.Box3();
+  o.traverse((m) => { if (!m.isMesh || !m.geometry || !m.geometry.attributes.position) return; if (!m.geometry.boundingBox) m.geometry.computeBoundingBox(); tmp.copy(m.geometry.boundingBox).applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, m.matrixWorld)); box.union(tmp); });
+  if (box.isEmpty()) return null; const ws = new V3(); o.matrixWorld.decompose(new V3(), new Q(), ws); const size = box.getSize(new V3());
+  return { h: [Math.abs(size.x * ws.x) / 2 + margin, Math.abs(size.y * ws.y) / 2 + margin, Math.abs(size.z * ws.z) / 2 + margin], c: box.getCenter(new V3()) };
+}
+/* ---- where the physics runs: on a GitHub runner ("server") or in small slices on this phone, with progress and Cancel ---- */
+const phys = { busy: false, cancel: false, last: null };
+const physWhere = () => { try { return localStorage.getItem('physWhere') === 'phone' ? 'phone' : 'server'; } catch { return 'server'; } };
+function physProgress(text, frac) {
+  const box = $('#physprog'); if (!box) return; box.hidden = false; $('#physmsg').textContent = text; setStatus(text);
+  const bar = $('#physbar'); if (frac == null) bar.classList.add('wait'); else { bar.classList.remove('wait'); bar.style.width = Math.max(2, Math.min(100, Math.round(frac * 100))) + '%'; }
+}
+function physEnd() { const box = $('#physprog'); if (box) box.hidden = true; ['#phys-server', '#phys-phone'].forEach((q) => { const b = $(q); if (b) b.disabled = false; }); }
+const physStop = () => { if (phys.cancel) throw Object.assign(new Error('Physics cancelled.'), { name: 'Cancelled' }); };
+const nextTurn = () => new Promise((r) => setTimeout(r, 0));
+async function runPhysicsJob(cfg, where) {
+  const want = where === 'phone' || where === 'server' ? where : physWhere(); let fellBack = null; const t0 = performance.now();
+  if (want === 'server') {
+    try {
+      const { repo, token } = ghConfig(); if (!token) throw new Error('no GitHub token is set (Scenes tab)');
+      const { res, seconds } = await runOnServer(cfg, {
+        repo, relayApi, gh,
+        putBytes: (url, bytes, onP) => putWithProgress(url, new Blob([bytes]), onP, 'application/octet-stream'),
+        getBytes: async (url) => { const r = await fetch(url, { cache: 'no-store' }); if (r.status === 404) { try { await r.arrayBuffer(); } catch { /* ignore */ } return null; } if (!r.ok) throw new Error(`result download said ${r.status}`); return new Uint8Array(await r.arrayBuffer()); },
+        onStatus: physProgress, cancelled: () => phys.cancel,
+      });
+      return { res, ran_on: 'server', seconds: +seconds.toFixed(1) };
+    } catch (e) {
+      if (e && e.name === 'Cancelled') throw e;
+      fellBack = e.message || String(e); log('physics server run failed: ' + fellBack); toast('Server unavailable: running on this phone instead.');
+    }
+  }
+  physProgress('Phone: loading the physics engine…', null); await nextTurn(); physStop();
+  const R = await loadRapier(); physStop();
+  const res = await simulateAsync(R, cfg, {
+    sliceMs: MEM.light ? 30 : 50, cancelled: () => phys.cancel, tick: () => { kick(300); return nextTurn(); },
+    onProgress: (p) => physProgress(p.phase === 'build' ? `Phone: building collision shapes ${p.done}/${p.total}` : `Phone: simulating ${Math.round((100 * p.done) / Math.max(1, p.total))}%`, p.phase === 'build' ? p.done / Math.max(1, p.total) * 0.1 : 0.1 + 0.9 * p.done / Math.max(1, p.total)),
+  });
+  return { res, ran_on: 'phone', seconds: +((performance.now() - t0) / 1000).toFixed(1), ...(fellBack ? { server_failed: fellBack } : {}) };
+}
 async function simulatePhysics(a = {}) {
+  if (phys.busy) throw new Error('A physics run is already in progress. Wait for it or press Cancel in the app.');
+  phys.busy = true; phys.cancel = false; ['#phys-server', '#phys-phone'].forEach((q) => { const b = $(q); if (b) b.disabled = true; }); physProgress('Physics: reading the scene…', null);
+  const keepTime = curTime;
+  try { return await simulatePhysicsRun(a); }
+  catch (err) { try { restPose(); seek(Math.min(keepTime, (getClip() || { duration: keepTime }).duration)); } catch { /* the scene is as it was */ } if (err && err.name === 'Cancelled') toast('Physics cancelled.'); throw err; }
+  finally { phys.busy = false; phys.cancel = false; physEnd(); }
+}
+async function simulatePhysicsRun(a = {}) {
   const c = getClip(); const fps = Math.max(1, rcfg.fps || 30);
   const from = Math.max(0, +a.from || 0); const to = Math.max(from + 1 / fps, a.to != null ? +a.to : Math.max(c.duration, from + 1 / fps));
   const F = Math.round((to - from) * fps); if (F > 60 * 600) throw new Error('That range is too long to simulate in one go (limit 10 minutes); use from/to.');
-  ensureShells(); const linkedKids = new Set(scn.links.map((l) => l.child)); // a parented object follows its parent, so it is not simulated
-  const objs = physObjects().filter((o) => colData.has(o.name) && !linkedKids.has(o.name));
+  ensureShells(); const linkedKids = new Set(scn.links.map((l) => l.child)); // a parented object follows its parent: its collider goes where the parent goes
+  const objs = physObjects().filter((o) => colData.has(o.name));
   if (!objs.length) throw new Error('No objects with colliders.');
-  setStatus('Loading physics engine…'); const R = await loadRapier();
   const upm = unitsPerMeter(); const W = scn.world || {};
   // the animator's own keys drive the targets (never the previous bake)
   const author = { tracks: Object.fromEntries(Object.entries(c.tracks).map(([n, tr]) => [n, { ...tr, p: authored(tr, 'p'), q: authored(tr, 'q') }])) };
   restPose(); sample(author, from); root.updateMatrixWorld(true);
-  const info = objs.map((o) => {
+  const allInfo = objs.map((o) => {
     const eff = effective(o.name), d = colData.get(o.name), h = hipsOf(o.name); const rig = !!(h && d.rig && d.rig.length);
     return { o, eff, d, h, rig, name: o.name, tg: { p: new Float64Array(3 * (F + 1)), q: new Float64Array(4 * (F + 1)), vis: new Uint8Array(F + 1) },
-      poses: rig ? new Float64Array((F + 1) * d.rig.length * 7) : null, hipsLocal: rig ? new Float64Array(3 * (F + 1)) : null, ref: {} };
-  }).filter((x) => x.eff.collider && !linkedKids.has(x.name));
+      poses: null, hipsLocal: rig ? new Float64Array(3 * (F + 1)) : null, ref: {}, kids: [] };
+  }).filter((x) => x.eff.collider);
+  // Something held or attached (a gun parented to a hand, a box on a truck) never has a collider of its own to fight its carrier: it becomes part of the
+  // carrier's body, so it moves with the carrier, blocks it and pushes loose things. On a rigged character it is one more body piece that follows the hand;
+  // on any other object its shape is added to the carrier's rigid shape. A parented object whose carrier has no collider is a kinematic body.
+  const carrierName = (name) => { const l = scn.links.find((q) => q.child === name); if (!l) return null; try { const c = topName(l.parent); return c !== name ? c : null; } catch { return null; } };
+  for (const x of allInfo) {
+    if (!linkedKids.has(x.name)) continue;
+    const carrier = allInfo.find((y) => y.name === carrierName(x.name));
+    if (carrier && carrier.rig) { const part = heldPart(x.o, x.d.margin || 0); if (part) { x.held = true; x.part = part; carrier.kids.push(x); continue; } }
+    else if (carrier) { x.held = true; (carrier.glued ??= []).push(x); continue; }
+    x.eff = { ...x.eff, mode: 'kinematic' };
+  }
+  const info = allInfo.filter((x) => !x.held);
+  for (const x of info) if (x.rig) { x.nParts = x.d.rig.length + x.kids.length; x.poses = new Float64Array((F + 1) * x.nParts * 7); }
   // collision shapes come from the scene as it is at the start of the range (so they are wherever the meshes really are)
   for (const x of info) {
-    if (x.rig) { x.shape = { type: 'rig', parts: x.d.rig.map((P) => ({ kind: P.kind, r: P.r, hh: P.hh, h: P.h })), poses: x.poses }; continue; }
+    if (x.rig) { x.shape = { type: 'rig', parts: [...x.d.rig.map((P) => ({ kind: P.kind, r: P.r, hh: P.hh, h: P.h })), ...x.kids.map((k) => ({ kind: 'cuboid', h: k.part.h }))], poses: x.poses }; continue; }
     bodyFrame(x.o, x.name, x.ref);
     const inv = new THREE.Matrix4().compose(x.ref.p, x.ref.q, ONE).invert(); const v = new V3();
-    x.shape = { type: 'multi', items: x.d.meshes.map((M) => {
+    x.shape = { type: 'multi', items: [x, ...(x.glued || [])].flatMap((y) => y.d.meshes).map((M) => {
       const mt = new THREE.Matrix4().multiplyMatrices(inv, M.mesh.matrixWorld); const out = new Float32Array(M.positions.length);
       for (let i = 0; i < M.positions.length; i += 3) { v.set(M.positions[i], M.positions[i + 1], M.positions[i + 2]).applyMatrix4(mt); out[i] = v.x; out[i + 1] = v.y; out[i + 2] = v.z; }
       return x.eff.mode === 'static' ? { type: 'trimesh', positions: out, index: M.index } : { type: 'hull', points: out };
     }) };
   }
+  let lastYield = performance.now();
   for (let f = 0; f <= F; f++) {
     sample(author, from + f / fps); root.updateMatrixWorld(true);
     for (const x of info) {
       bodyFrame(x.o, x.name, x.ref); x.ref.p.toArray(x.tg.p, 3 * f); x.ref.q.toArray(x.tg.q, 4 * f); x.tg.vis[f] = x.o.visible ? 1 : 0;
       if (x.rig) x.h.position.toArray(x.hipsLocal, 3 * f);
-      if (x.rig) x.d.rig.forEach((P, i) => { const bone = nodes.get(P.bone); if (!bone) return; const pz = partPose(P, bone, true); const o7 = (f * x.d.rig.length + i) * 7; pz.p.toArray(x.poses, o7); pz.q.toArray(x.poses, o7 + 3); });
+      if (x.rig) x.d.rig.forEach((P, i) => { const bone = nodes.get(P.bone); if (!bone) return; const pz = partPose(P, bone, true); const o7 = (f * x.nParts + i) * 7; pz.p.toArray(x.poses, o7); pz.q.toArray(x.poses, o7 + 3); });
+      if (x.rig) x.kids.forEach((k, j) => { // a held object's piece follows the object; while it is not attached it is parked out of the way
+        const o7 = (f * x.nParts + x.d.rig.length + j) * 7; const on = activeLink(scn.links, k.name, from + f / fps);
+        if (!on || !k.o.visible) { x.poses.set([0, -1e5, 0, 0, 0, 0, 1], o7); return; }
+        k.o.updateWorldMatrix(true, false); const wp = new V3(), wq = new Q(), ws2 = new V3(); k.o.matrixWorld.decompose(wp, wq, ws2); const c = k.part.c.clone().applyMatrix4(k.o.matrixWorld);
+        x.poses.set([c.x, c.y, c.z, wq.x, wq.y, wq.z, wq.w], o7);
+      });
       if (f === 0 && x.h) { x.h.parent.updateWorldMatrix(true, false); x.toLocal = new THREE.Matrix3().setFromMatrix4(new THREE.Matrix4().copy(x.h.parent.matrixWorld).invert()); }
     }
-    if (f % 100 === 0) { setStatus(`Physics: reading poses ${Math.round((100 * f) / F)}%`); await new Promise((r) => setTimeout(r, 0)); }
+    if (performance.now() - lastYield > 40) { physStop(); physProgress(`Physics: reading poses ${Math.round((100 * f) / F)}%`, null); kick(300); await nextTurn(); lastYield = performance.now(); }
   }
   const bodies = info.map((x) => ({ name: x.name, mode: x.eff.mode, mass: x.eff.mass, friction: x.eff.friction, restitution: x.eff.restitution, linear_damping: x.eff.linear_damping, angular_damping: x.eff.angular_damping,
     accel: x.eff.accel, lock_rotation: x.eff.lock_rotation || x.rig, release_at: x.eff.release_at || 0, velocity: x.eff.velocity, shape: x.shape, targets: x.tg }));
-  setStatus('Physics: simulating…'); await new Promise((r) => setTimeout(r, 20));
-  const res = simulate(R, { upm, gravity: W.gravity ?? 9.81, fps, from, to, substeps: 4, floor: W.floor_y ?? null, bodies });
+  physStop();
+  const job = await runPhysicsJob({ upm, gravity: W.gravity ?? 9.81, fps, from, to, substeps: 4, floor: W.floor_y ?? null, bodies }, a.where); const res = job.res; physStop();
+  physProgress('Physics: writing the result…', 1);
+  lastSim = { from, fps, upm, off: {}, moved: {}, contacts: res.contacts }; // for the performance layer: where were driven bodies held back, what did loose things do
+  for (const x of info) {
+    const out = res.bodies[x.name]; if (!out) continue;
+    if (x.eff.mode === 'driven') { const off = new Float64Array(2 * (F + 1)); for (let f = 0; f <= F; f++) { off[2 * f] = out.p[3 * f] - x.tg.p[3 * f]; off[2 * f + 1] = out.p[3 * f + 2] - x.tg.p[3 * f + 2]; } lastSim.off[x.name] = off; }
+    else if (x.eff.mode === 'dynamic') lastSim.moved[x.name] = uV([out.p[3 * F] - out.p[0], out.p[3 * F + 1] - out.p[1], out.p[3 * F + 2] - out.p[2]]).map((v) => +v.toFixed(3));
+  }
   // write the result into the keyframes
   const tolP = 0.002 * upm, tolQ = 0.002; let written = 0;
   const put2 = (node, k, keys, tol) => {
@@ -1714,9 +1901,29 @@ async function simulatePhysics(a = {}) {
   c.duration = Math.max(c.duration, to); scn.baked = true; scn.stale = false;
   restPose(); syncAnimUI(); seek(Math.min(curTime, c.duration)); saveSoon(); setStatus('Physics done');
   const bodiesOut = info.map((x) => ({ object: x.name, mode: x.eff.mode, mass: x.eff.mass, collider: x.rig ? `${x.d.rig.length} body pieces following the pose` : `${x.d.meshes.length} mesh collider(s)` }));
-  return { simulated: { from, to, frames: F, fps, units_per_meter: upm }, bodies: bodiesOut, tracks_written: written, contacts: res.contacts.map((k) => ({ ...k })).slice(0, 200), contacts_total: res.contacts.length,
+  phys.last = { ran_on: job.ran_on, seconds: job.seconds, server_failed: job.server_failed || null, frames: F };
+  return { simulated: { from, to, frames: F, fps, units_per_meter: upm, ran_on: job.ran_on, seconds: job.seconds, ...(job.server_failed ? { server_failed: job.server_failed } : {}) }, bodies: bodiesOut, tracks_written: written, contacts: res.contacts.map((k) => ({ ...k })).slice(0, 200), contacts_total: res.contacts.length,
     note: 'Keys written into the animation. Authored keys are kept: edit and call simulate_physics again, or clear_physics_bake to go back.' };
 }
+function syncPhysUI() {
+  const w = physWhere(); const sv = $('#phys-server'), ph = $('#phys-phone'); if (!sv || !ph) return;
+  sv.classList.toggle('primary', w === 'server'); ph.classList.toggle('primary', w === 'phone');
+  const n = $('#physnote'); if (n) n.textContent = `Claude's physics runs use: ${w === 'server' ? 'the server (falls back to the phone if it cannot be reached)' : 'this phone'}. The button you tap sets this.`
+    + (phys.last ? ` Last run: ${phys.last.ran_on === 'server' ? 'server' : 'phone'}, ${phys.last.seconds} s${phys.last.server_failed ? ` (server failed: ${phys.last.server_failed})` : ''}.` : '');
+}
+async function physButton(where) {
+  if (phys.busy) return toast('Physics is already running.');
+  try { localStorage.setItem('physWhere', where); } catch { /* storage blocked: the choice lasts until restart */ }
+  syncPhysUI();
+  try {
+    await perfBeforeCommand('simulate_physics'); const r = await simulatePhysics({ where }); syncPhysUI();
+    const x = r.simulated; toast(`Physics done on the ${x.ran_on === 'server' ? 'server' : 'phone'} in ${x.seconds} s` + (x.server_failed ? ' (the server failed, so the phone did it)' : ''));
+  } catch (err) { syncPhysUI(); if (!(err && err.name === 'Cancelled')) toast(err.message || String(err)); }
+}
+$('#phys-server').addEventListener('click', () => physButton('server'));
+$('#phys-phone').addEventListener('click', () => physButton('phone'));
+$('#physcancel').addEventListener('click', () => { phys.cancel = true; $('#physmsg').textContent = 'Cancelling…'; });
+syncPhysUI();
 function clearPhysicsBake() {
   let n = 0;
   for (const c of Object.values(clips)) for (const tr of Object.values(c.tracks)) if (tr.src) { for (const k of Object.keys(tr.src)) tr[k] = tr.src[k]; delete tr.src; n++; }
@@ -1731,8 +1938,9 @@ function getPhysics() {
 function setPhysics(a) {
   const name = topName(a.node); const cur = { ...(scn.physics[name] || {}) };
   for (const k of PH_KEYS) { const v = k === 'accel' ? a.drive_accel : a[k]; if (v !== undefined) cur[k] = k === 'velocity' ? uV(v) : v; }
+  if (a.movable !== undefined && a.mode === undefined) cur.mode = a.movable ? 'dynamic' : 'static'; // movable: gets pushed and knocked (takes force from whatever hits it); immovable: scenery
   scn.physics[name] = cur;
-  if (a.collider !== undefined || a.margin !== undefined || a.mode !== undefined) { const o = nodes.get(name); if (o) { try { buildShell(o); } catch (err) { log(err.message); } } }
+  if (a.collider !== undefined || a.margin !== undefined || a.mode !== undefined || a.movable !== undefined) { const o = nodes.get(name); if (o) { try { buildShell(o); } catch (err) { log(err.message); } } }
   const e = effective(name); return { object: name, ...e, velocity: uV(e.velocity), note: 'Call simulate_physics to apply. Velocity uses the user axes (X right, Y forward, Z up).' };
 }
 function setPhysicsWorld(a) {
@@ -1846,6 +2054,7 @@ function getVisemes(a) {
     note: ms.length ? 'lip_sync writes mouth keys on every mesh listed here.' : 'No viseme or JawOpen morph targets under this node. Use a character with viseme blendshapes (get_hierarchy shows morph_targets).' };
 }
 const envCache = new Map();
+window.__lowMemory = () => { envCache.clear(); toast('The phone is low on memory. Close other apps if the app slows down.'); }; // called by the Android shell
 async function audioEnvelope(file) {
   if (envCache.has(file)) return envCache.get(file);
   const AC = window.AudioContext || window.webkitAudioContext; if (!AC) throw new Error('This device cannot decode audio for lip sync. Pass start and end instead of audio.');
@@ -1953,7 +2162,7 @@ function syncPromoUI() {
 async function storePromo(file) {
   const n = native(); if (!n || !proj || !n.writeProjectBinary) throw new Error('Open a project folder first: the clip is stored in it.');
   if (!PROMO_RE.test(file.name)) throw new Error('Choose a video file (mp4, mov, m4v, webm or mkv).');
-  if (file.size > 80 * 1048576) throw new Error('That clip is over 80 MB. Use a shorter or more compressed clip.');
+  if (file.size > 25 * 1048576) throw new Error('That clip is over 25 MB (the phone runs out of memory above that). Use a shorter or more compressed clip.');
   const bytes = new Uint8Array(await file.arrayBuffer()); const base = 'like_and_subscribe.' + file.name.split('.').pop().toLowerCase();
   if (projExtra.promo && projExtra.promo.file !== base) n.deleteProjectFile('promo/' + projExtra.promo.file);
   const res = n.writeProjectBinary('promo/' + base, b64(bytes)); if (res !== 'ok') throw new Error('Could not save the clip: ' + res);
@@ -1974,7 +2183,332 @@ async function packPromo(files, notes) {
   return { file: 'promo/' + p.file, positions: { ...p.positions } };
 }
 
+/* ------------------------------------------------------------------ performance: act, one action timeline per character
+   Claude sends high-level actions (act). The app keeps them per character (scn.perf.chars[name] = {blocks, custom, profile}), saved next to the
+   character's animation as <Character>.perf.json. director.js chains the blocks in time, works out durations, headings, easing, clip speeds,
+   emotion, dialogue and camera shots. Nothing is written into the clip until the performance is "flushed" (get_performance / solve_performance,
+   a preview, a render or autosave), so a batch of 30 act calls costs one write and one collision check. The flush:
+     1. solves every character, writes object keys + library clips (in place, the object carries the travel) + custom keyframe actions,
+     2. writes emotions (face morphs), dialogue (audio + lip sync + subtitles) and camera shots,
+     3. runs the physics over the whole scene (every collider, characters included). A walking character that is held back is stopped on the
+        spot (the walk ends where it was stopped, the later actions chain from there); movable things it pushed get the force. Up to 5 passes. */
+const perfOf = (name) => (scn.perf.chars[name] ??= { character: name, blocks: [], custom: {}, profile: {}, dirty: true, written: false });
+const perfPlans = new Map(); // character -> latest solution (not saved)
+const r3 = (a) => a.map((v) => +v.toFixed(3));
+let libClipList = null;
+
+function perfCharacter(raw) {
+  const n = topName(raw); const o = nodes.get(n);
+  if (!o || o.parent !== root) throw new Error(`"${raw}" is not a top-level object. Use a character or object name from get_hierarchy.`);
+  return n;
+}
+function perfUpm() {
+  if (scn.world && scn.world.units_per_meter) return scn.world.units_per_meter;
+  const hs = Object.values(scn.perf.chars).map((c) => c.profile.height).filter((h) => h > 0).sort((a, b) => a - b);
+  return hs.length ? (hs[hs.length >> 1] > 20 ? 100 : 1) : unitsPerMeter();
+}
+/** What the app knows about a character: height, rig, measured strides, where it starts (its rest pose, in the user's axes). */
+function perfProfile(name) {
+  const P = perfOf(name).profile; const o = nodes.get(name);
+  if (!(P.height > 0)) { restPose(); const b = liveBoxIn(root, o); P.height = Math.max(1e-3, b.max.y - b.min.y); }
+  P.rigged = !!rigOf(name); P.strides ??= {};
+  const r = rest.get(name); P.initial = r ? { p: uV(r.p), yaw: eulDeg(new Q().fromArray(uQ(r.q)))[2] } : { p: [0, 0, 0], yaw: 0 };
+  return P;
+}
+async function libClips() {
+  if (libClipList && libClipList.key === lib.length) return libClipList;
+  const r = await listAnimations(); const out = r.clips.map((c) => ({ name: c.name, duration: c.duration }));
+  for (const n of r.single_file_clips) if (!out.some((c) => c.name === n)) out.push({ name: n, duration: null });
+  out.key = lib.length; libClipList = out; return out;
+}
+const normName = (s) => String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
+async function resolveClipName(action) {
+  const list = await libClips(); const a = normName(action); if (!a) return null;
+  const shortest = (arr) => arr.sort((x, y) => x.name.length - y.name.length)[0] || null;
+  return list.find((c) => normName(c.name) === a) || shortest(list.filter((c) => normName(c.name).startsWith(a))) || shortest(list.filter((c) => normName(c.name).includes(a)));
+}
+/** Library clip -> { name, duration, loop, stride } (stride = scene units per second of travel at speed 1, measured from the clip's hips, or null). */
+async function perfClipMeta(key, name, P, upm) {
+  const c = await resolveClipName(key); if (!c) return null;
+  const { ac, s } = await findClipSource(c.name);
+  let stride = P.strides[c.name];
+  if (stride === undefined) {
+    stride = null; const rig = rigOf(name);
+    if (rig && ac.duration > 0) {
+      try {
+        const std = new Map(rig.bones.map((b) => [b.standard, b.node])); const hips = std.get('Hips'); const tr = convertClip(ac, (n) => std.get(n)).tracks[hips]; const rr = rest.get(hips);
+        if (tr && tr.p.length > 1 && rr) { const a = tr.p[0], b = tr.p[tr.p.length - 1]; const ratio = s.hipsRest[1] ? rr.p[1] / s.hipsRest[1] : 1; const v = (Math.hypot(b[1] - a[1], b[3] - a[3]) * ratio) / ac.duration; stride = v > 0.15 * upm ? +v.toFixed(4) : null; }
+      } catch { stride = null; }
+    }
+    P.strides[c.name] = stride;
+  }
+  return { name: c.name, duration: +ac.duration, loop: /(idle|walk|run|jog|loop|cycle)/i.test(c.name), stride };
+}
+function perfPoint(ref, t) { // a character (where it is at time t), or any node in the scene (where it is now), in the user's axes
+  const pl = perfPlans.get(ref);
+  if (pl && pl.segments.length) { const s = pl.segments.find((x) => t >= x.t0 && t < (x.limit ?? x.t1)) || pl.segments[pl.segments.length - 1]; return s.stateAt(t).p; }
+  const pc = scn.perf.chars[ref]; if (pc && pc.profile.initial) return pc.profile.initial.p;
+  const o = nodes.get(ref); if (!o) return null; o.updateWorldMatrix(true, false); return uV(o.getWorldPosition(new V3()).toArray());
+}
+async function perfEnv(name, blocks) {
+  const P = perfProfile(name); const upm = perfUpm(); const rigged = !!rigOf(name); const metas = new Map(); const C = perfOf(name);
+  if (rigged) for (const b of blocks) {
+    const key = b.clip || b.action;
+    if ((BUILTIN_ACTIONS.includes(b.action.toLowerCase()) && !b.clip) || C.custom[b.action] || metas.has(key)) continue;
+    metas.set(key, await perfClipMeta(key, name, P, upm));
+  }
+  const idle = rigged ? await perfClipMeta('idle', name, P, upm) : null;
+  return { upm, rigged, idle, custom: C.custom, clipFor: (k) => metas.get(k) || null, pointOf: perfPoint };
+}
+async function solveChar(name, blocks = perfOf(name).blocks) { const env = await perfEnv(name, blocks); return solveCharacter(blocks, perfOf(name).profile.initial, env); }
+async function solveAll(names) {
+  const out = new Map(); const refs = names.some((n) => perfOf(n).blocks.some((b) => typeof b.look_at === 'string' || (b.camera && b.camera.to)));
+  for (let it = 0; it < (refs ? 2 : 1); it++) for (const n of names) { const sol = await solveChar(n); out.set(n, sol); perfPlans.set(n, sol); }
+  return out;
+}
+const perfClip = () => { const pf = scn.perf; let c = pf.clip && clips[pf.clip]; if (!c) c = (activeClip && clips[activeClip]) || ensureClip('Main'); pf.clip = c.name; return c; };
+
+/* --- writing a solved character into the clip */
+function clearOwned(name, c) {
+  const wipe = (n) => { const tr = c.tracks[n]; if (!tr) return; tr.p = []; tr.q = []; if (n !== name) tr.s = []; delete tr.src; };
+  wipe(name); const rig = rigOf(name); const arm = rig && nodes.get(rig.armature); if (arm) arm.traverse((n) => wipe(n.name));
+}
+function applyCustom(name, pl, c) {
+  const def = perfOf(name).custom[pl.name]; if (!def) return;
+  const rig = rigOf(name); const std = new Map(rig ? rig.bones.map((b) => [b.standard, b.node]) : []); const one = def.duration / pl.speed;
+  for (const [bone, tr] of Object.entries(def.tracks)) {
+    const node = std.get(bone) || (nodes.has(bone) ? bone : null);
+    if (!node) throw new Error(`Custom action "${pl.name}": ${name} has no bone or node "${bone}". Standard bone names: ${[...std.keys()].join(', ') || '(this object has no armature)'}.`);
+    const top = nodes.get(node).parent === root; const track = trackOf(c, node); const r = rest.get(node) || { p: [0, 0, 0], q: [0, 0, 0, 1], s: [1, 1, 1] };
+    const o = { start: pl.start, speed: pl.speed, blend: pl.blend, end: pl.start + one };
+    if (tr.rot) track.q = mergeTrack(track.q, tr.rot.map(([t, x, y, z]) => { const q = new Q().setFromEuler(eul([x, y, z])).toArray(); return [t, ...(top ? uQ(q) : q)]; }), { ...o, isQuat: true, rest: r.q });
+    if (tr.pos) track.p = mergeTrack(track.p, tr.pos.map(([t, x, y, z]) => [t, ...(top ? uV([x, y, z]) : [x, y, z])]), { ...o, rest: r.p });
+    if (tr.scale) track.s = mergeTrack(track.s, tr.scale.map(([t, x, y, z]) => [t, ...(top ? uS([x, y, z]) : [x, y, z])]), { ...o, rest: r.s });
+  }
+}
+async function writeChar(name, sol) {
+  const c = perfClip(); const P = perfOf(name).profile; activeClip = c.name;
+  clearOwned(name, c);
+  const ok = objectKeys(sol, P.initial); const tr = trackOf(c, name);
+  tr.p = ok.p.map(([t, x, y, z]) => [t, ...uV([x, y, z])]);
+  tr.q = ok.yaw.map(([t, yaw]) => [t, ...uQ(new Q().setFromEuler(eul([0, 0, yaw])).toArray())]);
+  for (const pl of expandPlacements(sol)) {
+    if (pl.kind === 'clip') await applyClip({ character: name, clip: pl.name, as: c.name, start: pl.start, speed: pl.speed, blend: pl.blend, mode: 'merge', in_place: pl.inPlace, carry_position: !pl.inPlace });
+    else applyCustom(name, pl, c);
+  }
+  c.duration = Math.max(c.duration, sol.end);
+}
+function writeEmotions(name, sol, warnings) {
+  const c = perfClip(); const P = perfOf(name).profile; const o = nodes.get(name);
+  for (const { mesh, ch } of P.emoCh || []) { const tr = c.tracks[mesh]; if (tr && tr.m) delete tr.m[ch]; }
+  P.emoCh = [];
+  const events = sol.segments.filter((s) => s.block && s.block.emotion).map((s) => ({ t: s.t0, emotion: s.block.emotion })); if (!events.length) return;
+  const meshNames = {}; // lip sync owns the viseme and jaw channels: emotions never touch them
+  o.traverse((m) => { if (!m.morphTargetDictionary) return; const names = Object.keys(m.morphTargetDictionary); const res = resolveChannels(names); const own = new Set([...Object.values(res.map), res.jaw].filter(Boolean)); meshNames[m.name] = names.filter((n) => !own.has(n)); });
+  const keys = emotionKeys(events, meshNames);
+  for (const [mesh, chans] of Object.entries(keys)) { const tr = trackOf(c, mesh); tr.m ??= {}; for (const [ch, arr] of Object.entries(chans)) { tr.m[ch] = arr; P.emoCh.push({ mesh, ch }); } }
+  for (const ev of events) if (ev.emotion.name !== 'neutral' && !Object.keys(keys).length) { warnings.push(`${name} has no face morph targets for the emotion "${ev.emotion.name}". Pass emotion.weights {morph: value} with names from get_hierarchy.`); break; }
+}
+function removeDialogue(b) {
+  const r = b.dlg; if (!r) return;
+  if (r.file) scn.audio = scn.audio.filter((q) => !(q.file === r.file && Math.abs(q.start - r.start) < 1e-3));
+  scn.subs = scn.subs.filter((q) => !(q.start >= r.from - 0.07 && q.end <= r.to + 0.25 && (!r.speaker || !q.speaker || q.speaker === r.speaker)));
+  if (r.lip) { try { clearLipSync({ node: b.character, from: r.from - 0.25, to: r.to + 0.3, clip: perfClip().name }); } catch { /* the face may be gone */ } }
+  b.dlg = null; b.dlgSig = null;
+}
+async function writeDialogues(name, sol, warnings) {
+  for (const s of sol.segments) {
+    const b = s.block; if (!b || !b.dialogue) continue; const d = b.dialogue; const t = +(s.t0 + d.offset).toFixed(3);
+    const sig = JSON.stringify([t, name, d.text, d.audio, d.speaker, d.end, d.intensity, d.volume]);
+    if (b.dlgSig === sig) continue;
+    if (b.dlg) removeDialogue(b);
+    try {
+      const args = { node: name, text: d.text, speaker: d.speaker || name, start: t, intensity: d.intensity ?? undefined, volume: d.volume ?? undefined, clip: perfClip().name, lipsync: visemeMeshes(name).length > 0 };
+      if (d.audio) args.audio = d.audio; else args.end = d.end ?? t + d.text.length * 0.065 + 0.3;
+      const r = await addDialogue(args);
+      b.dlg = { start: t, from: r.from, to: r.to, file: d.audio ? findAudio(d.audio) : null, lip: !!r.lip_sync, speaker: args.speaker }; b.dlgSig = sig;
+    } catch (err) { warnings.push(`${b.id}: dialogue not added: ${err.message}`); b.dlgSig = null; }
+  }
+}
+function writeCameras(sols) {
+  const pf = scn.perf; const keys = []; const upm = perfUpm();
+  const heightOf = (n) => (scn.perf.chars[n] && scn.perf.chars[n].profile.height) || 1.75 * upm;
+  const stateOf = (n, t) => { const sol = sols.get(n); if (!sol || !sol.segments.length) return { p: [0, 0, 0], yaw: 0 }; const s = sol.segments.find((x) => t >= x.t0 && t < (x.limit ?? x.t1)) || sol.segments[sol.segments.length - 1]; return s.stateAt(t); };
+  for (const [name, sol] of sols) for (const s of sol.segments) {
+    const cam = s.block && s.block.camera; if (!cam) continue;
+    const subject = (t) => ({ ...stateOf(name, t), h: heightOf(name) });
+    const toName = cam.to || [...sols.keys()].find((k) => k !== name) || null; const other = toName && sols.has(toName) ? (t) => ({ ...stateOf(toName, t), h: heightOf(toName) }) : null;
+    const t0 = s.t0 + cam.offset; const t1 = t0 + (cam.duration ?? Math.max(0.1, (s.limit ?? s.t1) - s.t0 - cam.offset));
+    keys.push(...shotKeys(cam, t0, t1, subject, other));
+  }
+  const old = new Set(pf.camTimes.map((t) => Math.round(t * 1000)));
+  const raw = camRaw.filter((k) => !old.has(Math.round(+k.time * 1000)));
+  if (!keys.length) { if (raw.length !== camRaw.length) setCamera(raw); pf.camTimes = []; return 0; }
+  setCamera(mergeRaw(raw, keys.map((k) => ({ ...k, position: uV(k.position), look_at: uV(k.look_at) })))); pf.camTimes = keys.map((k) => k.time); return keys.length;
+}
+
+/* --- collisions */
+async function collisionPasses(live, solsIn) {
+  const pf = scn.perf; let sols = solsIn; ensureShells();
+  if (physObjects().filter((o) => (scn.physics[o.name] || {}).collider !== false && colData.has(o.name)).length < 2) return { checked: false, reason: 'fewer than two objects with colliders' };
+  activeClip = perfClip().name; let passes = 0, contacts = 0;
+  for (;;) {
+    const end = Math.max(0.5, ...[...sols.values()].map((s) => s.end)); let sim;
+    try { sim = await simulatePhysics({ from: 0, to: end }); } catch (err) { return { checked: false, reason: err.message }; }
+    passes++; contacts = sim.contacts_total;
+    const stops = passes < 5 ? findStops(sols, lastSim, 0.05 * (lastSim.upm || 1)) : [];
+    if (!stops.length) break;
+    for (const st of stops) { const b = pf.chars[st.character].blocks.find((x) => x.id === st.id); if (b) { b.stop = { t: st.t, p: st.p.map((v) => +v.toFixed(4)), by: st.by }; pf.chars[st.character].dirty = true; } }
+    clearPhysicsBake(); sols = await solveAll(live);
+    for (const n of live) if (pf.chars[n].dirty) { await writeChar(n, sols.get(n)); pf.chars[n].dirty = false; }
+    writeCameras(sols);
+  }
+  const stopped = live.flatMap((n) => pf.chars[n].blocks.filter((b) => b.stop).map((b) => ({ character: n, action_id: b.id, action: b.action, stopped_at: b.stop.t, position: r3(b.stop.p), blocked_by: b.stop.by || null })));
+  return { checked: true, passes, contacts, stopped, pushed: lastSim ? Object.entries(lastSim.moved).filter(([, v]) => Math.hypot(...v) > 0.02 * (lastSim.upm || 1)).map(([object, d]) => ({ object, moved_by: d })) : [] };
+}
+
+/* --- the flush */
+let perfFlush = null;
+function flushPerformance(opts = {}) {
+  if (perfFlush) return perfFlush;
+  perfFlush = (async () => { try { return await flushNow(opts); } catch (err) { log('performance: ' + err.message); scn.perf.pending = false; scn.perf.report = { error: err.message }; return { error: err.message, notice: 'The performance could not be solved: ' + err.message }; } finally { perfFlush = null; } })();
+  return perfFlush;
+}
+async function flushNow({ force = false, collisions } = {}) {
+  const pf = scn.perf; if (!pf.pending && !force) return null;
+  pf.pending = false; const warnings = []; const t0 = performance.now(); setStatus('Solving the performance…');
+  const names = Object.keys(pf.chars).filter((n) => nodes.has(n)); const live = names.filter((n) => pf.chars[n].blocks.length);
+  const wantCol = collisions !== undefined ? collisions : pf.collisions;
+  if (scn.baked) clearPhysicsBake();
+  for (const n of names) { // characters that lost all their actions give their body back; earlier stops are re-found by the collision pass
+    const C = pf.chars[n];
+    if (!C.blocks.length && C.written) { clearOwned(n, perfClip()); C.written = false; }
+    if (wantCol) for (const b of C.blocks) if (b.stop) { delete b.stop; C.dirty = true; }
+  }
+  let sols = await solveAll(live);
+  for (const n of live) if (force || pf.chars[n].dirty) { await writeChar(n, sols.get(n)); pf.chars[n].dirty = false; pf.chars[n].written = true; }
+  for (const n of live) { writeEmotions(n, sols.get(n), warnings); await writeDialogues(n, sols.get(n), warnings); }
+  const camKeys0 = writeCameras(sols);
+  const col = wantCol && live.length ? await collisionPasses(live, sols) : { checked: false, reason: wantCol ? 'no characters have actions' : 'collisions are turned off' };
+  restPose(); syncAnimUI(); seek(Math.min(curTime, perfClip().duration)); saveSoon(); syncCamUI();
+  const end = Math.max(0, ...live.map((n) => (perfPlans.get(n) || { end: 0 }).end));
+  pf.report = { solved_in_s: +((performance.now() - t0) / 1000).toFixed(1), characters: live.length, length_seconds: +end.toFixed(2), camera_keys: camKeys0, collisions: col, ...(warnings.length ? { warnings } : {}) };
+  const bits = [];
+  if (col.stopped && col.stopped.length) bits.push('Stopped by a collision: ' + col.stopped.map((s) => `${s.character} (${s.action_id}) at ${s.stopped_at}s by ${s.blocked_by || 'an object'}`).join('; '));
+  if (col.pushed && col.pushed.length) bits.push('Pushed by force: ' + col.pushed.map((p) => p.object).join(', '));
+  if (warnings.length) bits.push(warnings.join(' | '));
+  setStatus('Performance solved');
+  return { report: pf.report, ...(bits.length ? { notice: bits.join('. ') } : {}) };
+}
+/** Run before commands that look at or save the scene; reports a collision stop or a problem on the command's own result. */
+async function perfBeforeCommand(cmd) {
+  if (!scn.perf.pending || PERF_LAZY.has(cmd)) return null;
+  const r = await flushPerformance(); return r && r.notice ? r.notice : null;
+}
+const PERF_LAZY = new Set(['act', 'edit_action', 'remove_action', 'define_action', 'list_actions', 'get_performance', 'solve_performance', 'list_library', 'add_assets', 'remove_asset', 'auto_rig', 'suggest_rig', 'create_armature', 'get_hierarchy', 'get_mesh_info', 'list_animations', 'set_physics', 'set_physics_world', 'get_physics', 'set_parent', 'get_parents', 'list_audio', 'set_audio', 'clear_audio', 'get_scene_audio', 'add_subtitles', 'set_subtitle_style', 'list_subtitles', 'clear_subtitles', 'get_promo', 'set_promo', 'camera_set_keys', 'camera_orbit', 'camera_clear', 'camera_get', 'set_render_settings', 'render_status', 'set_visibility', 'show_between', 'get_visemes']);
+function queuePerfFlush() { busyCmds++; cmdChain = cmdChain.then(() => flushPerformance()).catch(() => {}).finally(() => { busyCmds--; saveSoon(); }); }
+function dropPerf(name) { if (scn.perf.chars[name]) { for (const b of scn.perf.chars[name].blocks) removeDialogue(b); delete scn.perf.chars[name]; scn.perf.pending = true; } perfPlans.delete(name); }
+
+/* --- the commands */
+function blockSummary(b, s) {
+  return { id: b.id, character: b.character, action: b.action,
+    ...(s ? { start: +s.t0.toFixed(3), end: +(s.limit ?? s.t1).toFixed(3), from_position: r3(s.from.p), to_position: r3(s.to.p), from_facing: +s.from.yaw.toFixed(1), to_facing: +s.to.yaw.toFixed(1) } : {}),
+    ...(s && s.limit != null ? { interrupted_at: +s.limit.toFixed(3) } : {}),
+    ...(b.stop ? { stopped: { at: b.stop.t, position: r3(b.stop.p), blocked_by: b.stop.by || null } } : {}),
+    ...(s && s.notes.length ? { notes: s.notes } : {}),
+    ...(b.emotion ? { emotion: b.emotion.name } : {}), ...(b.dialogue ? { dialogue: b.dialogue.text } : {}), ...(b.camera ? { camera: b.camera.shot } : {}) };
+}
+async function actOne(a) {
+  const b = cleanAction(a); b.character = perfCharacter(b.character); const name = b.character; const C = perfOf(name); perfProfile(name);
+  if (typeof b.look_at === 'string' && !nodes.has(b.look_at)) throw new Error(`look_at "${b.look_at}" is not in the scene (see get_hierarchy).`);
+  if (b.camera && b.camera.to && !nodes.has(b.camera.to)) throw new Error(`camera.to "${b.camera.to}" is not in the scene (see get_hierarchy).`);
+  const warnings = [];
+  if (b.dialogue && b.dialogue.audio && b.dialogue.audio_len == null) { try { b.dialogue.audio_len = await audioDuration(findAudio(b.dialogue.audio)); } catch (err) { warnings.push(err.message); } }
+  b.id = 'a' + (++scn.perf.seq);
+  let sol; try { sol = await solveChar(name, [...C.blocks, b]); } catch (err) { scn.perf.seq--; throw err; }
+  C.blocks.push(b); C.dirty = true; scn.perf.pending = true; perfPlans.set(name, sol);
+  return { ...blockSummary(b, sol.segments.find((s) => s.id === b.id)), ...(warnings.length ? { warnings } : {}) };
+}
+async function actCmd(a) {
+  if (Array.isArray(a.actions)) { const out = []; for (const x of a.actions) out.push(await actOne(x)); return { actions: out, note: PERF_NOTE }; }
+  return { ...(await actOne(a)), note: PERF_NOTE };
+}
+const PERF_NOTE = 'Planned. Keys, emotion, dialogue, camera and the collision check are applied when you call get_performance or solve_performance (or preview / render / autosave).';
+function findBlock(id) {
+  for (const C of Object.values(scn.perf.chars)) { const i = C.blocks.findIndex((b) => b.id === id); if (i >= 0) return { C, i, b: C.blocks[i] }; }
+  throw new Error(`No action "${id}". Call get_performance for the ids.`);
+}
+async function editActionCmd(a) {
+  const { C, i, b } = findBlock(a.id); const patch = { ...a }; delete patch.id;
+  if (patch.character && perfCharacter(patch.character) !== b.character) throw new Error('An action cannot change character: remove it and act again.');
+  delete patch.character;
+  const raw = { ...b, ...patch }; if ('start_time' in patch) { raw.start = patch.start_time; delete raw.start_time; }
+  if ('dialogue' in patch && raw.dialogue && typeof raw.dialogue === 'object') raw.dialogue = { ...raw.dialogue, audio_len: undefined };
+  const nb = cleanAction(raw); nb.id = b.id;
+  const moved = ['start_time', 'action', 'target_position', 'distance', 'duration', 'speed', 'ease', 'facing', 'look_at'].some((k) => k in patch);
+  if (b.stop && !moved) nb.stop = b.stop; nb.dlg = b.dlg; nb.dlgSig = b.dlgSig;
+  if (nb.dialogue && nb.dialogue.audio && nb.dialogue.audio_len == null) { try { nb.dialogue.audio_len = await audioDuration(findAudio(nb.dialogue.audio)); } catch { /* reported when written */ } }
+  const blocks = C.blocks.slice(); blocks[i] = nb; const sol = await solveChar(b.character, blocks);
+  C.blocks = blocks; C.dirty = true; scn.perf.pending = true; perfPlans.set(b.character, sol);
+  return { ...blockSummary(nb, sol.segments.find((s) => s.id === nb.id)), later_actions: C.blocks.length - 1 - i, note: PERF_NOTE };
+}
+async function removeActionCmd(a) {
+  let C, gone;
+  if (a.id) { const f = findBlock(a.id); C = f.C; gone = [f.b]; }
+  else if (a.character) {
+    C = perfOf(perfCharacter(a.character));
+    if (a.from == null && a.to == null && a.all !== true) throw new Error('Give id, or character with all:true, or character with from/to (seconds) to remove the actions that start in that range.');
+    const sol = perfPlans.get(C.character); const startOf = (b) => { const s = sol && sol.segments.find((x) => x.id === b.id); return s ? s.t0 : b.start ?? 0; };
+    gone = C.blocks.filter((b) => a.all === true || (startOf(b) >= (a.from ?? 0) - 1e-6 && startOf(b) <= (a.to ?? Infinity) + 1e-6));
+  } else throw new Error('Give id, or character with all:true or from/to.');
+  const left = C.blocks.filter((b) => !gone.includes(b)); const sol = left.length ? await solveChar(C.character, left) : null;
+  for (const b of gone) removeDialogue(b);
+  C.blocks = left; C.dirty = true; scn.perf.pending = true; if (sol) perfPlans.set(C.character, sol); else perfPlans.delete(C.character);
+  return { removed: gone.map((b) => b.id), remaining: left.length, note: left.length ? PERF_NOTE : 'No actions left: the character returns to its rest pose when the performance is next applied.' };
+}
+function defineActionCmd(a) {
+  const names = Array.isArray(a.character) ? a.character : [a.character]; if (!names.filter(Boolean).length) throw new Error('define_action needs character (a name or a list of names).');
+  const key = String(a.name || '').trim().replace(/[^A-Za-z0-9_-]/g, '_'); if (!key) throw new Error('define_action needs a name (letters, digits, _ or -).');
+  if (BUILTIN_ACTIONS.includes(key.toLowerCase())) throw new Error(`"${key}" is a built-in action name.`);
+  const def = cleanCustom(a); const done = [];
+  for (const raw of names) { const n = perfCharacter(raw); const C = perfOf(n); C.custom[key] = def; if (C.blocks.some((b) => b.action === key)) { C.dirty = true; scn.perf.pending = true; } done.push(n); }
+  return { action: key, duration: def.duration, loop: def.loop, bones: Object.keys(def.tracks), defined_for: done, note: 'Use it with act {character, action:"' + key + '"}. Keys are like set_keyframe on the bone (Euler degrees in the bone\'s own axes), times in seconds from the start of the action; it is blended in and out like a library clip.' };
+}
+async function listActionsCmd(a = {}) {
+  const list = await libClips();
+  const custom = Object.fromEntries(Object.entries(scn.perf.chars).filter(([n, C]) => (!a.character || n === a.character) && Object.keys(C.custom).length).map(([n, C]) => [n, Object.fromEntries(Object.entries(C.custom).map(([k, d]) => [k, { duration: d.duration, loop: d.loop, bones: Object.keys(d.tracks) }]))]));
+  return { library_clips: list.map((c) => c.name), custom, built_in: { hold: 'keep the pose (dialogue, emotion or camera only)', idle: 'stand (idle clip)', turn: 'turn on the spot (facing, look_at or target_position)', place: 'jump to target_position / facing at start_time' },
+    note: 'Any library clip name works as the action. Clips with walk/run/jog/sneak/... in the name travel when you give target_position (x right, y forward, z up) or distance; other clips play where the character stands.' };
+}
+const charSummary = (n) => {
+  const C = scn.perf.chars[n]; const sol = perfPlans.get(n);
+  return { character: n, height: C.profile.height ? +C.profile.height.toFixed(3) : null, rigged: !!C.profile.rigged, start_position: C.profile.initial ? r3(C.profile.initial.p) : null, custom_actions: Object.keys(C.custom),
+    actions: C.blocks.map((b) => blockSummary(b, sol && sol.segments.find((s) => s.id === b.id))) };
+};
+async function getPerformanceCmd(a = {}, force = false) {
+  const r = await flushPerformance({ force, collisions: a.collisions }); if (r && r.error) throw new Error(r.error);
+  const names = a.character ? [perfCharacter(a.character)] : Object.keys(scn.perf.chars).filter((n) => scn.perf.chars[n].blocks.length || Object.keys(scn.perf.chars[n].custom).length);
+  const need = names.filter((n) => scn.perf.chars[n].blocks.length && !perfPlans.has(n)); if (need.length) await solveAll(need);
+  return { clip: scn.perf.clip, characters: names.map(charSummary), last_solve: scn.perf.report, camera_keys_from_actions: scn.perf.camTimes.length };
+}
+function perfFile(name) {
+  const C = scn.perf.chars[name]; const { height, rigged, strides, emoCh } = C.profile;
+  return { format: PERF_FORMAT, character: name, profile: { height, rigged, strides, emoCh }, custom: C.custom, blocks: C.blocks, saved: new Date().toISOString() };
+}
+function loadPerfFile(d) {
+  if (!d || d.format !== PERF_FORMAT || !d.character || !Array.isArray(d.blocks)) return false;
+  scn.perf.chars[d.character] = { character: d.character, blocks: d.blocks, custom: d.custom || {}, profile: d.profile || {}, dirty: false, written: true };
+  return true;
+}
+
 const commands = {
+  act: (a) => actCmd(a),
+  edit_action: (a) => editActionCmd(a),
+  remove_action: (a) => removeActionCmd(a),
+  define_action: (a) => defineActionCmd(a),
+  list_actions: (a) => listActionsCmd(a),
+  get_performance: (a) => getPerformanceCmd(a),
+  solve_performance: (a) => getPerformanceCmd(a, true),
   set_parent: (a) => setParent(a),
   get_parents: (a) => getParents(a),
   get_visemes: (a) => getVisemes(a),
@@ -2086,7 +2620,7 @@ const commands = {
 };
 
 /* ------------------------------------------------------------------ relay link */
-const EDITS = new Set(['add_assets', 'remove_asset', 'auto_rig', 'create_armature', 'apply_clip', 'set_morph', 'reset_pose', 'set_transform', 'set_keyframe', 'clear_keyframes', 'set_clip', 'set_visibility', 'show_between', 'set_physics']);
+const EDITS = new Set(['act', 'edit_action', 'remove_action', 'define_action', 'add_assets', 'remove_asset', 'auto_rig', 'create_armature', 'apply_clip', 'set_morph', 'reset_pose', 'set_transform', 'set_keyframe', 'clear_keyframes', 'set_clip', 'set_visibility', 'show_between', 'set_physics']);
 let ws = null, wanted = false;
 const logEl = $('#log'); const logLines = [];
 function log(msg) { logLines.push(new Date().toLocaleTimeString() + '  ' + msg); if (logLines.length > 40) logLines.shift(); logEl.textContent = logLines.slice().reverse().join('\n'); }
@@ -2100,18 +2634,29 @@ function openSocket() {
   ws.onopen = () => { setLink(true, 'Connected'); log('connected'); refreshVideos().catch(() => {}); };
   ws.onclose = () => { setLink(false, wanted ? 'Reconnecting…' : 'Not connected'); if (wanted) setTimeout(openSocket, 3000); };
   ws.onerror = () => log('connection error');
-  ws.onmessage = async (e) => {
+  // Commands run strictly one after another, so two requests can never touch the scene (or the autosave) at the same time.
+  ws.onmessage = (e) => {
     let m; try { m = JSON.parse(e.data); } catch { return; }
-    try {
-      const fn = commands[m.cmd]; if (!fn) throw new Error('Unknown command ' + m.cmd);
-      let result = await fn(m.args || {}); log(m.cmd + ' ok'); if (EDITS.has(m.cmd)) markDirty(); else saveSoon();
-      if (m.cmd !== 'name_scene' && needsSceneName()) { // ask Claude for a scene name before the animations are filed into a folder
-        const notice = 'ACTION REQUIRED: two or more objects are animated, so the animations will be saved in a scene folder. Call name_scene now with one short, descriptive name for the whole scene (letters, digits, _ or -, no spaces, e.g. Bank_Heist_Lobby). Until then the files stay in animations/.';
-        result = (result && typeof result === 'object' && !Array.isArray(result)) ? { ...result, action_required: notice } : { result, action_required: notice };
-      }
-      ws.send(JSON.stringify({ id: m.id, ok: true, result }));
-    } catch (err) { log(m.cmd + ' failed: ' + err.message); ws.send(JSON.stringify({ id: m.id, ok: false, error: err.message })); }
+    busyCmds++;
+    cmdChain = cmdChain.then(() => runCommand(m)).catch(() => {}).finally(() => { busyCmds--; });
   };
+}
+let cmdChain = Promise.resolve();
+async function runCommand(m) {
+  kick(1500);
+  const sock = ws; const reply = (o) => { try { if (sock && sock.readyState === 1) sock.send(JSON.stringify({ id: m.id, ...o })); } catch { /* link dropped */ } };
+  try {
+    const fn = commands[m.cmd]; if (!fn) throw new Error('Unknown command ' + m.cmd);
+    const perfNote = await perfBeforeCommand(m.cmd); // pending actions are applied (and collisions checked) before anything looks at or saves the scene
+    let result = await fn(m.args || {}); log(m.cmd + ' ok');
+    if (perfNote && result && typeof result === 'object' && !Array.isArray(result)) result = { ...result, performance_update: perfNote }; if (EDITS.has(m.cmd)) markDirty(); else saveSoon();
+    if (m.cmd !== 'name_scene' && needsSceneName()) { // ask Claude for a scene name before the animations are filed into a folder
+      const notice = 'ACTION REQUIRED: two or more objects are animated, so the animations will be saved in a scene folder. Call name_scene now with one short, descriptive name for the whole scene (letters, digits, _ or -, no spaces, e.g. Bank_Heist_Lobby). Until then the files stay in animations/.';
+      result = (result && typeof result === 'object' && !Array.isArray(result)) ? { ...result, action_required: notice } : { result, action_required: notice };
+    }
+    reply({ ok: true, result });
+  } catch (err) { log(m.cmd + ' failed: ' + (err && err.message)); reply({ ok: false, error: String((err && err.message) || err) }); }
+  kick(1500); await sleep(MEM.gap); // a short gap so the screen can draw between commands
 }
 $('#connect').addEventListener('click', () => {
   wanted = true; try { localStorage.setItem('link', JSON.stringify({ url: $('#url').value, tok: $('#token').value })); } catch {}
@@ -2124,6 +2669,9 @@ function keepAlive(on) { try { if (window.Android && window.Android.setKeepAlive
 try { const s = JSON.parse(localStorage.getItem('link') || 'null'); if (s) { $('#url').value = s.url || ''; $('#token').value = s.tok || ''; } } catch {}
 
 /* ------------------------------------------------------------------ shell wiring */
+for (const ev of ['pointerdown', 'pointermove', 'pointerup', 'wheel', 'touchstart', 'touchmove', 'keydown', 'input', 'change', 'click']) document.addEventListener(ev, () => kick(), { passive: true, capture: true });
+window.addEventListener('resize', () => kick());
+{ const lm = document.getElementById('lightmode'); if (lm) { lm.checked = MEM.light; lm.addEventListener('change', () => { try { localStorage.setItem('lightMode', lm.checked ? 'on' : 'off'); } catch { /* ignore */ } toast('Light mode ' + (lm.checked ? 'on' : 'off') + '. Close and reopen the app to apply it.'); }); } }
 $('#loadbtn').addEventListener('click', () => $('#zipin').click());
 $('#libq').addEventListener('input', buildLibrary);
 $('#autorig').addEventListener('click', (e) => runBusy(e.currentTarget, async () => {
@@ -2148,6 +2696,9 @@ $('#tabs').addEventListener('click', (e) => {
 buildTree(); buildLibrary(); syncAnimUI();
 let last = performance.now();
 renderer.setAnimationLoop((now) => {
+  if (document.hidden || now - last < MEM.minFrameMs) return; // idle while hidden; 25 fps in light mode
+  if (MEM.light && !playing && now > drawUntil && now - lastDraw < 1000) return; // light mode draws only while something changes (and once a second)
+  lastDraw = now;
   const dt = (now - last) / 1000; last = now;
   if (playing && activeClip) {
     const c = clips[activeClip]; const cv = camView && camKeys.length; const end = cv ? renderDuration() : c.duration; curTime += dt;
