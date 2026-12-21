@@ -946,6 +946,26 @@ function sceneObjects() {
   }
   return out;
 }
+/** What a scene file stores about an object: only where it starts and its physics. What the object IS (asset, node names, rig) lives in world.json. */
+const slimObjects = () => sceneObjects().map((o) => ({ name: o.name, kind: o.kind, transform: o.transform, carrier: o.carrier, physics: o.physics }));
+/** world.json records joined with a scene's records. Objects the scene does not list come back as { absent: true } (hidden in that scene). Older scene files that hold full records still work. */
+function mergeRecs(sceneRecs, worldRecs) {
+  const s = new Map((sceneRecs || []).map((o) => [o.name, o])); const w = new Map((worldRecs || []).map((o) => [o.name, o])); const out = [];
+  for (const b of worldRecs || []) out.push(s.has(b.name) ? { ...b, ...s.get(b.name) } : { ...b, absent: true });
+  for (const o of sceneRecs || []) if (!w.has(o.name)) out.push(o);
+  return out;
+}
+const WORLD_REL = 'animations/world.json';
+const readWorld = () => { if (!proj) return null; if (proj.world === undefined) proj.world = readJson(WORLD_REL); return proj.world; };
+/** The world file is the one list of every FBX in the project. Before the first scene it is the arrangement as it stands; once scenes exist it is FIXED:
+ *  objects that are new to the viewport are appended, nothing in it is moved, changed or removed. Returns how many files were written, and { added }. */
+function saveWorld(info) {
+  if (!proj || !root.children.length) return 0;
+  const cur = sceneObjects(); let w = readWorld(); const have = new Set(((w && w.objects) || []).map((o) => o.name));
+  if (!w || !(w.fixed || proj.scenes.length)) w = { format: 'fbx-animator-world/1', fixed: proj.scenes.length > 0, name: null, duration: 0, settings: sceneSettings(), camera: camRaw, objects: cur, physics: { world: scn.world } };
+  else { const add = cur.filter((o) => !have.has(o.name)); if (!add.length) return 0; w.objects.push(...add); if (info) info.added = add.map((o) => o.name); }
+  proj.world = w; return writeIf(WORLD_REL, w) ? 1 : 0;
+}
 const audioEnd = () => scn.audio.reduce((m, c) => Math.max(m, cueEnd(c)), 0);
 const cueEnd = (c) => (c.end != null ? c.end : c.start + (c.dur || 0));
 
@@ -962,14 +982,11 @@ function saveProject() {
   const n = native(); if (!n || !proj || proj.restoring) return;
   const stamp = new Date().toISOString();
   let wrote = 0;
+  wrote += saveWorld(); // the world file: arranged before the first scene, fixed afterwards (new objects are appended)
   if (proj.group) {
-    const scene = { format: 'fbx-animator-scene/1', name: proj.group, duration: +renderDuration().toFixed(3), settings: sceneSettings(), camera: camRaw, objects: sceneObjects(), audio: scn.audio, links: scn.links, subtitles: { cues: scn.subs }, physics: { world: scn.world, baked: scn.baked, stale: scn.stale }, performance: { clip: scn.perf.clip, camTimes: scn.perf.camTimes, seq: scn.perf.seq, collisions: scn.perf.collisions }, saved: stamp };
+    const scene = { format: 'fbx-animator-scene/2', name: proj.group, duration: +renderDuration().toFixed(3), settings: sceneSettings(), camera: camRaw, objects: slimObjects(), audio: scn.audio, links: scn.links, subtitles: { cues: scn.subs }, physics: { world: scn.world, baked: scn.baked, stale: scn.stale }, performance: { clip: scn.perf.clip, camTimes: scn.perf.camTimes, seq: scn.perf.seq, collisions: scn.perf.collisions }, saved: stamp };
     if (writeIf(`${sceneDir()}/scene.json`, scene)) wrote++;
   } else {
-    if (root.children.length) { // the world is being arranged before the first scene: keep it, so a restart does not lose it
-      const world = { format: 'fbx-animator-world/1', name: null, duration: 0, settings: sceneSettings(), camera: camRaw, objects: sceneObjects(), physics: { world: scn.world } };
-      if (writeIf('animations/world.json', world)) wrote++;
-    }
     const camText = JSON.stringify({ format: 'fbx-animator-camera/1', settings: rcfg, keys: camRaw }); // older projects keep one global camera file
     if ((camRaw.length || proj.camLast) && camText !== proj.camLast && n.writeProjectFile('animations/camera.json', camText) === 'ok') proj.camLast = camText;
   }
@@ -1101,10 +1118,10 @@ function beginScene(raw) {
   if (proj.scenes.includes(name)) throw new Error(`Scene "${name}" already exists. Use open_scene to continue it.`);
   if (!proj.group && collectByObject().size) throw new Error('There is animation that is not in a scene yet. Call name_scene to keep it as a scene, then begin_scene for the next one. (Placing objects before the first scene is fine: that is the world the first scene starts from.)');
   saveProject();
+  { const w = readWorld(); if (w && !w.fixed) { w.fixed = true; proj.world = w; proj.last.delete(WORLD_REL); writeIf(WORLD_REL, w); } } // from the first scene on, the world file never changes
   const first = !proj.scenes.length; const state = captureEndState();
   resetSceneAnimation(); applyStartState(state);
   proj.group = name; proj.scenes.push(name); proj.needsName = false; forgetSceneFiles();
-  try { native().deleteProjectFile('animations/world.json'); } catch { /* the first scene replaces it */ }
   saveProject(); showNameBox(); setProjLabel();
   return { scene: name, order: proj.scenes.indexOf(name) + 1, ...worldReport(), note: (first ? 'First scene: it starts from the world as you arranged it. ' : 'Everything stays where the previous scene left it (hidden things stay hidden). ') + 'Direct only what moves: act, set_visibility to show or hide, set the camera. It saves automatically. Call begin_scene again for the next scene.' };
 }
@@ -1175,7 +1192,9 @@ async function restoreScene(name, { inPlace = false } = {}) { // inPlace: the ob
   try {
     let files = []; try { files = JSON.parse(n.listProject()); } catch {}
     const dir = sceneDir(name);
-    const sj = name ? readJson(`${dir}/scene.json`) : readJson('animations/world.json'); // before the first scene the arranged world is in world.json
+    const sj = name ? readJson(`${dir}/scene.json`) : readJson(WORLD_REL); // before the first scene the arranged world is in world.json
+    const worldObjs = (name && readWorld() && readWorld().objects) || [];
+    const recs = name && sj ? mergeRecs(sj.objects, worldObjs) : (sj && sj.objects) || []; // every object of the world; the ones this scene does not list are hidden in it
     if (sj) {
       rcfg = cleanSettings({ ...(sj.settings || {}), width: rcfg.width, height: rcfg.height, fps: rcfg.fps }, RENDER_DEFAULTS);
       camRaw = Array.isArray(sj.camera) ? sj.camera : []; camKeys = camRaw.length ? normalizeKeys(camRaw) : [];
@@ -1196,7 +1215,7 @@ async function restoreScene(name, { inPlace = false } = {}) { // inPlace: the ob
       const cur = best.get(d.object); if (!cur || (d.saved || '') > (cur.saved || '')) best.set(d.object, d);
     }
     const order = []; // objects in the saved order first, then any that only have animation files
-    for (const o of (sj && sj.objects) || []) order.push([o.name, o]);
+    for (const o of recs) order.push([o.name, o]);
     for (const k of best.keys()) if (!order.some(([x]) => x === k)) order.push([k, null]);
     const notes = []; let i = 0;
     for (const [oname, rec] of order) {
@@ -1228,9 +1247,10 @@ async function restoreScene(name, { inPlace = false } = {}) { // inPlace: the ob
       } catch (err) { notes.push(`${oname}: ${err.message}`); }
       await sleep(MEM.gap + 20);
     }
-    if (inPlace && sj && Array.isArray(sj.objects)) { // objects that were added after this scene was made are not part of it: take them out of the viewport (opening a later scene brings them back)
-      const keep = new Set(sj.objects.map((o) => o.name));
-      for (const o of [...root.children]) if (!isArmature(o.name) && hasMesh(o) && entryOf(o.name) && !keep.has(o.name)) { try { removeAsset(o.name); notes.push(`${o.name} is not part of this scene`); } catch (err) { notes.push(`${o.name}: ${err.message}`); } }
+    const absent = recs.filter((r) => r.absent && nodes.has(r.name)); // in the world but not used by this scene: hidden at its start, never removed
+    if (absent.length) {
+      const cn = (sj && sj.settings && sj.settings.clip && clips[sj.settings.clip] ? sj.settings.clip : null) || (clips.Main ? 'Main' : Object.keys(clips)[0]) || 'Main';
+      const hc = ensureClip(cn); for (const r of absent) { const tr = trackOf(hc, r.name); tr.v ??= []; put(tr.v, [0, 0]); }
     }
     const perfRe = new RegExp('^' + dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/[^/]+\\.perf\\.json$', 'i'); proj.perfFiles = new Map();
     for (const f of files) if (perfRe.test(f.path)) { const d = readJson(f.path); if (d && nodes.has(d.character) && loadPerfFile(d)) proj.perfFiles.set(d.character, f.path); }
@@ -1383,6 +1403,7 @@ async function buildProjectPackage(opt = {}, step = () => {}) {
   const unknown = wanted.filter((s) => !proj.scenes.includes(s)); if (unknown.length) throw new Error('Unknown scene(s): ' + unknown.join(', '));
   const fps = rcfg.fps; const ordered = proj.scenes.filter((s) => wanted.includes(s));
   const projFiles = JSON.parse(native().listProject()); const problems = [], notes = [];
+  const worldForPack = (readJson(WORLD_REL) || {}).objects || [];
   const files = {}; const scenesOut = []; const subsOut = []; const audio = []; const assetRels = new Set(); const cats = new Set(); let start = 0;
   for (const [i, name] of ordered.entries()) {
     const dir = `animations/${name}`; const sj = readJson(`${dir}/scene.json`); const before = problems.length;
@@ -1406,8 +1427,10 @@ async function buildProjectPackage(opt = {}, step = () => {}) {
     const frames = Math.max(1, Math.round(sj.duration * fps)); const id = `${String(i + 1).padStart(3, '0')}_${name}`;
     // an object that is hidden for the whole scene (a visibility key at 0 and no key that shows it) is left out of the render package: it costs memory and is never seen
     const hiddenAll = (o) => { const tr = merged.tracks[o.name]; return !!(tr && tr.v && tr.v.length && tr.v.every((k) => k[1] < 0.5)); };
-    const sceneObjs = (sj.objects || []).filter((o) => !hiddenAll(o));
-    for (const o of (sj.objects || [])) if (!sceneObjs.includes(o)) { delete merged.tracks[o.name]; if (o.rig) { delete merged.tracks[o.rig.armature]; for (const b of Object.values(o.rig.bones || {})) delete merged.tracks[b]; } }
+    const allObjs = mergeRecs(sj.objects, worldForPack).filter((o) => !o.absent);
+    if (allObjs.some((o) => !o.asset)) problems.push(`${name}: world.json does not describe ${allObjs.filter((o) => !o.asset).map((o) => o.name).join(', ')}`);
+    const sceneObjs = allObjs.filter((o) => o.asset && !hiddenAll(o));
+    for (const o of allObjs) if (!sceneObjs.includes(o) && o.asset) { delete merged.tracks[o.name]; if (o.rig) { delete merged.tracks[o.rig.armature]; for (const b of Object.values(o.rig.bones || {})) delete merged.tracks[b]; } }
     const recipe = { format: 'fbx-animator-scene/1', id, name, duration: sj.duration, settings: sj.settings || {}, objects: sceneObjs.map(({ physics, ...o }) => o), clip: clipName ? merged : null, camera: normalizeKeys(sj.camera), links: cleanLinks(sj.links) };
     files[`scenes/${id}/scene.json`] = strToU8(JSON.stringify(recipe));
     for (const o of sceneObjs) { assetRels.add(o.asset); cats.add(o.cat); }
@@ -2640,7 +2663,11 @@ const commands = {
     if (entries.length * count > 40) throw new Error(`That is ${entries.length * count} objects; add at most 40 at a time (phone memory).`);
     return { results: await addMany(entries, false, count) };
   },
-  remove_asset: (a) => { removeAsset(a.name); return { removed: a.name }; },
+  remove_asset: (a) => {
+    removeAsset(a.name);
+    if (a.from_world && proj) { const w = readWorld(); if (w) { w.objects = w.objects.filter((o) => o.name !== a.name); proj.world = w; proj.last.delete(WORLD_REL); writeIf(WORLD_REL, w); } }
+    return { removed: a.name, ...(a.from_world ? { removed_from_world_file: true } : { note: 'It is still in world.json, so open_scene brings it back. To hide it use set_visibility; to drop it for good pass from_world:true.' }) };
+  },
   suggest_rig: (a) => suggestRigFor(a.object),
   auto_rig: (a) => autoRig(a.object),
   create_armature: (a) => createArmature(a.object, a.joints),
@@ -2672,6 +2699,14 @@ const commands = {
     return { node: o.name, clip: c.name, visibility_keys: tr.v, note: 'Hidden before start' + (a.end != null ? ' and after end' : '') + '. Hidden objects are not drawn and have no collider.' };
   },
   begin_scene: (a) => beginScene(a.name),
+  save_world: () => { // the explicit "world is arranged" step: writes animations/world.json (creating it if the folder has none)
+    requireProject();
+    if (!root.children.length) throw new Error('The world is empty. Add the environment, props and characters first (add_assets, auto_rig, set_transform), then call save_world.');
+    const info = {}; proj.last.delete(WORLD_REL); saveWorld(info);
+    const w = readWorld(); const objs = (w && w.objects) || [];
+    const fixed = proj.scenes.length > 0;
+    return { saved: WORLD_REL, objects: objs.length, characters: objs.filter((o) => o.kind === 'character').map((o) => o.name), rigged: objs.filter((o) => o.rig).length, ...(info.added ? { added_to_world: info.added } : {}), next: fixed ? 'The world file is FIXED now that scenes exist: only new objects are appended, nothing in it moves. Scenes only say where objects move, and hide what they do not use.' : 'Call begin_scene with the first scene name. From then on world.json stays fixed; scenes only move, animate and hide its objects.' };
+  },
   get_scene_state: () => ({ scene: proj ? proj.group : null, ...worldReport(200) }),
   open_scene: (a) => openScene(a.name),
   list_scenes: () => listScenes(),
