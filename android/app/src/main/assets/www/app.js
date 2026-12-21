@@ -259,34 +259,51 @@ function importEmbedded(obj, map) {
 
 // FBX loads run one at a time (two parses at once would double the peak memory), and autosave waits for them.
 let assetChain = Promise.resolve();
-function addAsset(path, savedNames) {
+/** The library entry an object in the scene was made from (copies of one asset all map to the same entry). */
+function entryOf(name) {
+  const o = nodes.get(name); const p = o && o.userData && o.userData.entryPath;
+  return (p && lib.find((x) => x.path === p)) || lib.find((x) => x.node === name);
+}
+/** Name for another copy of an asset: Barrel, then Barrel(1), Barrel(2) ... (the first free one). */
+function copyName(base) {
+  const b = san(base); if (!used.has(b)) return b;
+  let i = 1; while (used.has(`${b}(${i})`)) i++; return `${b}(${i})`;
+}
+function addAsset(path, savedNames, opts) {
   assetLoads++;
-  const run = assetChain.then(() => addAssetNow(path, savedNames)).finally(() => { assetLoads--; kick(1500); });
+  const run = assetChain.then(() => addAssetNow(path, savedNames, opts)).finally(() => { assetLoads--; kick(1500); });
   assetChain = run.catch(() => {});
   return run;
 }
-async function addAssetNow(path, savedNames) {
+async function addAssetNow(path, savedNames, opts = {}) {
   const e = lib.find((x) => x.path === path); if (!e) throw new Error('Not in the library: ' + path);
   if (e.kind === 'animation') return loadAnimSource(e);
-  if (e.node && nodes.has(e.node)) return { name: e.node, already_in_scene: true };
+  if (e.node && nodes.has(e.node) && !opts.copy) return { name: e.node, already_in_scene: true, hint: 'To add another copy of it, call add_assets with count (it is named name(1), name(2) ...).' };
   const obj = await parseFbx(e);
   obj.name = e.name;
   const orig = []; obj.traverse((o) => orig.push([o.name, o]));
+  const wantName = copyName(e.name); const restoring = Array.isArray(savedNames) && savedNames.length && !used.has(savedNames[0]);
   register(obj, savedNames);
+  if (!restoring && obj.name !== wantName) { // a copy: Name(1), Name(2) instead of Name_2
+    used.delete(obj.name); obj.name = wantName; used.add(wantName); if (obj.userData.loadNames) obj.userData.loadNames[0] = wantName;
+  }
+  obj.userData.entryPath = e.path;
+  const copiesBefore = root.children.filter((c) => !isArmature(c.name) && c.userData && c.userData.entryPath === e.path).length;
   const map = new Map(); orig.forEach(([n, o]) => { if (!map.has(n)) map.set(n, o.name); });
   obj.traverse((o) => { if (o.isMesh) o.frustumCulled = false; });
   const first = !root.children.length;
-  if (e.kind === 'character') obj.position.x = -lib.filter((x) => x.kind === 'character' && x.node).length * 2.6; // line characters up along +X (user axes) so T-poses do not overlap
-  root.add(obj); e.node = obj.name;
+  if (e.kind === 'character') obj.position.x = -root.children.filter((c) => !isArmature(c.name) && hasMesh(c) && (entryOf(c.name) || {}).kind === 'character').length * 2.6; // line characters up along +X (user axes) so T-poses do not overlap
+  root.add(obj); if (!e.node || !nodes.has(e.node)) e.node = obj.name;
+  if (copiesBefore && e.kind !== 'character' && !restoring) { try { const b = liveBoxIn(root, obj); obj.position.x -= copiesBefore * ((b.max.x - b.min.x) * 1.2 + 0.1); } catch { /* the copy stays on top of the first; place it with set_transform */ } } // spread copies side by side (user +X) so they do not sit inside each other
   const imported = importEmbedded(obj, map);
   refresh(); if (first) frameAll(); syncAnimUI();
   if (!MEM.low) { try { buildShell(obj); } catch (err) { log('collider failed for ' + obj.name + ': ' + err.message); } } // low-memory phones build colliders only when needed
   const morphs = []; obj.traverse((o) => { if (o.morphTargetDictionary && !morphs.length) morphs.push(...Object.keys(o.morphTargetDictionary)); });
-  return { name: obj.name, kind: e.kind, rigged: hasRig(obj), embedded_clips: imported, morph_targets: morphs.length };
+  return { name: obj.name, kind: e.kind, rigged: hasRig(obj), embedded_clips: imported, morph_targets: morphs.length, ...(copiesBefore ? { copy_of: e.node === obj.name ? undefined : e.node, note: 'Another copy: it is a separate object; place it with set_transform. Rig it separately if it is a character.' } : {}) };
 }
 
 function removeAsset(name) {
-  const o = find(name); if (o.parent !== root) throw new Error('Only top-level objects can be removed.');
+  const o = find(name); const entry = entryOf(name); if (o.parent !== root) throw new Error('Only top-level objects can be removed.');
   const drop = (obj) => {
     obj.traverse((n) => { used.delete(n.name); rest.delete(n.name); for (const c of Object.values(clips)) delete c.tracks[n.name]; if (n.geometry) n.geometry.dispose(); dropLinksOf(n.name); });
     root.remove(obj);
@@ -298,7 +315,7 @@ function removeAsset(name) {
     rigs.splice(ri, 1); rigJoints.delete(name);
   }
   drop(o); disposeShell(name); delete scn.physics[name]; dropPerf(name);
-  const e = lib.find((x) => x.node === name); if (e) e.node = null;
+  if (entry && entry.node === name) { const other = root.children.find((c) => c !== o && c.userData && c.userData.entryPath === entry.path && !isArmature(c.name)); entry.node = other ? other.name : null; }
   tc.detach(); selected = null; refresh(); syncAnimUI();
 }
 
@@ -313,11 +330,11 @@ function resolveEntries(a) {
   }
   return [...new Set(out)];
 }
-async function addMany(entries, report) {
-  const first = !root.children.length; const results = [];
-  for (const [i, e] of entries.entries()) {
-    if (report) setStatus(`Loading ${i + 1}/${entries.length}: ${e.name}`);
-    try { results.push(await addAsset(e.path)); } catch (err) { results.push({ name: e.name, error: err.message }); }
+async function addMany(entries, report, count = 1) {
+  const first = !root.children.length; const results = []; const jobs = entries.flatMap((e) => Array.from({ length: count }, (_, k) => [e, k]));
+  for (const [i, [e, k]] of jobs.entries()) {
+    if (report) setStatus(`Loading ${i + 1}/${jobs.length}: ${e.name}`);
+    try { results.push(await addAsset(e.path, undefined, count > 1 || k > 0 ? { copy: true } : undefined)); } catch (err) { results.push({ name: e.name, error: err.message }); }
     await sleep(MEM.gap); // let the UI and the garbage collector breathe between files
   }
   if (first) frameAll();
@@ -429,6 +446,7 @@ function libRow(e) {
   else {
     if (e.kind === 'character' && e.node && nodes.has(e.node) && !hasRig(nodes.get(e.node))) btn('Rig', async () => { autoRig(e.node); toast(e.node + ' rigged. Check it in the Scene tab.'); });
     btn(e.node ? 'Remove' : 'Add', async () => { if (e.node) removeAsset(e.node); else await addAsset(e.path); });
+    if (e.node) btn('Copy', async () => { const r = await addAsset(e.path, undefined, { copy: true }); toast('Added ' + r.name); });
   }
   return r;
 }
@@ -606,7 +624,7 @@ function hierarchy(a = {}) {
     conventions: { axes: AXES_NOTE, up: '+Z', forward: '+Y', right: '+X', character_faces: '+Y (every object is added facing +Y)', rotation: 'Euler XYZ in degrees about the X, Y, Z axes above (yaw = about Z); child nodes and bones: local rotation relative to parent', units: 'scene units as imported (FBX files are often in centimetres)' },
     objects: list.map((o) => {
       const b = liveBox(o);
-      const e = lib.find((x) => x.node === o.name);
+      const e = entryOf(o.name);
       return { name: o.name, kind: /__Armature$/.test(o.name) ? 'armature' : e ? e.kind : 'object', rigged: hasRig(o), has_mesh: hasMesh(o), node_count: countNodes(o), world_bbox: ubox(b), ...(a.summary ? {} : { tree: nodeInfo(o, 0, max) }) };
     }),
     clips: clipSummary(),
@@ -916,7 +934,7 @@ function sceneObjects() {
   const armNames = new Set(rigs.map((r) => r.armature)); const out = [];
   for (const o of root.children) {
     if (armNames.has(o.name) || !hasMesh(o)) continue;
-    const e = lib.find((x) => x.node === o.name); if (!e) continue;
+    const e = entryOf(o.name); if (!e) continue;
     const rj = rigJoints.get(o.name), rg = rigs.find((r) => r.object === o.name), rst = rest.get(o.name);
     out.push({
       name: o.name, asset: e.rel, cat: e.cat, kind: e.kind, loadNames: o.userData.loadNames || null,
@@ -1197,7 +1215,7 @@ async function restoreScene(name, { inPlace = false } = {}) { // inPlace: the ob
         if (!o) {
           const e = (rec && lib.find((x) => x.rel === rec.asset && x.kind !== 'animation')) || lib.find((x) => x.name === oname && x.kind !== 'animation');
           if (!e) { notes.push(`${oname} is not in this library`); continue; }
-          await addAsset(e.path, rec && rec.loadNames); o = find(e.node || oname);
+          const got = await addAsset(e.path, rec && rec.loadNames, { copy: true }); o = find(got.name || oname);
         }
         const tf = (rec && rec.transform) || (d && d.transform);
         if (tf) { o.position.fromArray(tf.p); o.quaternion.fromArray(tf.q); o.scale.fromArray(tf.s); rest.set(o.name, { p: tf.p, q: tf.q, s: tf.s }); o.updateMatrixWorld(true); }
@@ -1212,7 +1230,7 @@ async function restoreScene(name, { inPlace = false } = {}) { // inPlace: the ob
     }
     if (inPlace && sj && Array.isArray(sj.objects)) { // objects that were added after this scene was made are not part of it: take them out of the viewport (opening a later scene brings them back)
       const keep = new Set(sj.objects.map((o) => o.name));
-      for (const o of [...root.children]) if (!isArmature(o.name) && hasMesh(o) && lib.find((x) => x.node === o.name) && !keep.has(o.name)) { try { removeAsset(o.name); notes.push(`${o.name} is not part of this scene`); } catch (err) { notes.push(`${o.name}: ${err.message}`); } }
+      for (const o of [...root.children]) if (!isArmature(o.name) && hasMesh(o) && entryOf(o.name) && !keep.has(o.name)) { try { removeAsset(o.name); notes.push(`${o.name} is not part of this scene`); } catch (err) { notes.push(`${o.name}: ${err.message}`); } }
     }
     const perfRe = new RegExp('^' + dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/[^/]+\\.perf\\.json$', 'i'); proj.perfFiles = new Map();
     for (const f of files) if (perfRe.test(f.path)) { const d = readJson(f.path); if (d && nodes.has(d.character) && loadPerfFile(d)) proj.perfFiles.set(d.character, f.path); }
@@ -1669,7 +1687,7 @@ const PH_KEYS = ['mode', 'collider', 'mass', 'friction', 'restitution', 'linear_
 const topName = (n) => { const o = find(n); const t = topOf(o); const r = rigs.find((x) => x.armature === t.name); return r ? r.object : t.name; };
 const rigOf = (name) => rigs.find((r) => r.object === name);
 const hipsOf = (name) => { const rg = rigOf(name); const b = rg && rg.bones.find((x) => x.standard === 'Hips'); return b ? nodes.get(b.node) || null : null; };
-const physObjects = () => { const arm = new Set(rigs.map((r) => r.armature)); return root.children.filter((o) => !arm.has(o.name) && hasMesh(o) && lib.find((x) => x.node === o.name)); };
+const physObjects = () => { const arm = new Set(rigs.map((r) => r.armature)); return root.children.filter((o) => !arm.has(o.name) && hasMesh(o) && entryOf(o.name)); };
 const ONE = new V3(1, 1, 1);
 
 function disposeShell(name) {
@@ -1799,7 +1817,7 @@ const ownedTracks = (name) => {
 };
 const authored = (tr, k) => (tr.src && tr.src[k]) || tr[k];
 function effective(name) {
-  const cfg = scn.physics[name] || {}; const d = colData.get(name); const rg = rigOf(name); const e = lib.find((x) => x.node === name);
+  const cfg = scn.physics[name] || {}; const d = colData.get(name); const rg = rigOf(name); const e = entryOf(name);
   const mode = defaultMode(name); const isChar = !!rg || (e && e.kind === 'character'); const upm = unitsPerMeter();
   const vol = d ? d.volume / (upm * upm * upm) : 0.1;
   return {
@@ -1813,7 +1831,7 @@ function effective(name) {
 }
 function unitsPerMeter() {
   if (scn.world && scn.world.units_per_meter) return scn.world.units_per_meter;
-  const chars = [...colData.entries()].filter(([n]) => { const e = lib.find((x) => x.node === n); return e && e.kind === 'character'; });
+  const chars = [...colData.entries()].filter(([n]) => { const e = entryOf(n); return e && e.kind === 'character'; });
   const dims = (chars.length ? chars : [...colData.entries()]).map(([, d]) => (chars.length ? d.size[1] : d.maxDim)).sort((a, b) => a - b);
   if (!dims.length) return 1; const m = dims[Math.floor(dims.length / 2)];
   return m > (chars.length ? 20 : 30) ? 100 : 1; // a 1.8-high person measured in cm is ~180; in metres ~1.8
@@ -2618,8 +2636,9 @@ const commands = {
   },
   add_assets: async (a) => {
     const entries = resolveEntries(a); if (!entries.length) throw new Error('Give category, names or paths.');
-    if (entries.length > 40) throw new Error(`That is ${entries.length} files; add at most 40 at a time (phone memory).`);
-    return { results: await addMany(entries, false) };
+    const count = a.count == null ? 1 : Math.max(1, Math.min(20, Math.floor(+a.count)));
+    if (entries.length * count > 40) throw new Error(`That is ${entries.length * count} objects; add at most 40 at a time (phone memory).`);
+    return { results: await addMany(entries, false, count) };
   },
   remove_asset: (a) => { removeAsset(a.name); return { removed: a.name }; },
   suggest_rig: (a) => suggestRigFor(a.object),

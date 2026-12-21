@@ -80,8 +80,8 @@ function buildServer() {
     { category: z.string().optional(), search: z.string().optional() });
 
   tool('add_assets',
-    'Load assets from the library into the scene by file name (without .fbx), path, or whole category. At most 40 per call. Characters are lined up along X, 2.6 m apart. Props and vehicles may bring their own clips (for example siren_flash). Add only what the shot needs; the phone has limited memory.',
-    { names: z.array(z.string()).optional(), paths: z.array(z.string()).optional(), category: z.string().optional() });
+    'Load assets from the library into the scene by file name (without .fbx), path, or whole category. At most 40 per call. Characters are lined up along X, 2.6 m apart. Props and vehicles may bring their own clips (for example siren_flash). Add only what the shot needs; the phone has limited memory. MORE THAN ONE OF THE SAME OBJECT: pass count (1-20) and that many NEW copies are added of each asset named: the first is called by the asset name, the next ones name(1), name(2) ... (for example Barrel, Barrel(1), Barrel(2)); if Barrel is already in the scene, count:2 adds Barrel(1) and Barrel(2). Each copy is a separate object with its own transform, visibility, physics and (for characters) rig, so place each with set_transform (copies of props are spread side by side to start with). Without count, an asset that is already in the scene is not added again. Copies are not loaded from disk twice by the render package.',
+    { names: z.array(z.string()).optional(), paths: z.array(z.string()).optional(), category: z.string().optional(), count: z.number().int().min(1).max(20).optional().describe('How many new copies of each named asset to add (names: name, name(1), name(2) ...)') });
 
   tool('remove_asset', 'Remove a top-level object (and its armature) from the scene.', { name: z.string() });
 

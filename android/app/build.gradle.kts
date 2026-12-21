@@ -11,8 +11,8 @@ android {
         applicationId = "com.fbxanimator"
         minSdk = 26
         targetSdk = 34
-        versionCode = 11
-        versionName = "1.10"
+        versionCode = 12
+        versionName = "1.11"
     }
     // Release signing is optional. It is enabled only when the environment provides a keystore
     // (GitHub Actions does this from repository secrets). Nothing secret is stored in this file.
