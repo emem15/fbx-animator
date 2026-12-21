@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { findStops, emotionKeys, cleanAction, solveCharacter, objectKeys, expandPlacements, progress, cruiseSpeed, yawToward, forward, wrap180, shotKeys, emotionWeights, cleanCustom, firstDeviation, defaultSpeedMps } from '../director.js';
+import { carrierPose, stateFromCarrier, carrierKeys, findStops, emotionKeys, cleanAction, solveCharacter, objectKeys, expandPlacements, progress, cruiseSpeed, yawToward, forward, wrap180, shotKeys, emotionWeights, cleanCustom, firstDeviation, defaultSpeedMps } from '../director.js';
 
 const near = (a, b, e = 1e-3, m = '') => assert.ok(Math.abs(a - b) < e, `${m} ${a} vs ${b}`);
 const nearV = (a, b, e = 1e-3) => a.forEach((x, i) => near(x, b[i], e, `[${i}]`));
@@ -173,5 +173,25 @@ sol = solveCharacter([A({ action: 'walk', target_position: [0, 3] })], { p: [0, 
   for (const arr of Object.values(ek.Face)) for (let i = 1; i < arr.length; i++) assert.ok(arr[i][0] >= arr[i - 1][0], 'sorted');
   const quick = emotionKeys([{ t: 1, emotion: { name: 'happy', intensity: 1 } }, { t: 1.1, emotion: { name: 'sad', intensity: 1 } }], meshes);
   for (const arr of Object.values(quick.Face)) for (let i = 1; i < arr.length; i++) assert.ok(arr[i][0] > arr[i - 1][0] - 1e-9, 'a change inside a ramp stays in order');
+}
+
+// --- carrier (a rigged character is moved by its armature, turning about itself, not about the world origin)
+{
+  const L0 = [3, 2, 0], yaw0 = 20; const rot = (v, d) => { const c = Math.cos(d * Math.PI / 180), s = Math.sin(d * Math.PI / 180); return [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]]; };
+  const world = (pa, rel, x) => { const r = rot(x, rel); return [pa[0] + r[0], pa[1] + r[1], pa[2] + r[2]]; }; // where the armature puts a rig-time point
+  let c = carrierPose(L0, yaw0, L0, yaw0); nearV(c.p, [0, 0, 0]); near(c.yaw, 0, 1e-9, 'identity when the character is where it was rigged');
+  c = carrierPose(L0, yaw0, [10, -4, 0], 110); nearV(world(c.p, c.yaw, L0), [10, -4, 0], 1e-3, 'the pivot lands on the wanted position'); near(c.yaw, 90, 1e-3);
+  const back = stateFromCarrier(L0, yaw0, c.p, c.yaw); nearV(back.p, [10, -4, 0], 1e-3); near(back.yaw, 110, 1e-3);
+  near(carrierPose(L0, 170, [0, 0, 0], -170).yaw, 20, 1e-6, 'relative yaw takes the short way round');
+  // a 90 degree turn in place, keys only at its two ends: the pivot must stay put between them (this is why turns are densified)
+  const ok = { p: [[0, 3, 2, 0], [2, 3, 2, 0]], yaw: [[0, 20], [0.9, 20], [1.275, 110], [2, 110]] };
+  const ck = carrierKeys(ok, L0, yaw0, 30); assert.ok(ck.p.length > 11 && ck.p.length === ck.yaw.length, `${ck.p.length} keys`);
+  const lerp = (keys, t) => { for (let i = 1; i < keys.length; i++) if (t <= keys[i][0] + 1e-9) { const a = keys[i - 1], b = keys[i], u = b[0] === a[0] ? 0 : (t - a[0]) / (b[0] - a[0]); return a.slice(1).map((x, j) => x + (b[1 + j] - x) * u); } return keys[keys.length - 1].slice(1); };
+  let worst = 0; for (let t = 0; t <= 2; t += 0.01) { const w = world(lerp(ck.p, t), lerp(ck.yaw, t)[0], L0); worst = Math.max(worst, Math.hypot(w[0] - 3, w[1] - 2)); }
+  assert.ok(worst < 0.02, `the pivot drifts ${worst.toFixed(4)} during a turn`);
+  const coarse = carrierKeys({ p: ok.p, yaw: [[0, 20], [2, 110]] }, L0, yaw0, 30); assert.ok(coarse.p.length > 50, 'a slow turn is sampled at the frame rate too');
+  // a walk: position follows, facing stays, and 350 -> 10 degrees is a 20 degree turn, not 340
+  const walk = carrierKeys({ p: [[0, 0, 0, 0], [1, 0, 5, 0]], yaw: [[0, 0], [1, 0]] }, [0, 0, 0], 0, 30); nearV(walk.p[1].slice(1), [0, 5, 0]); near(walk.yaw[1][1], 0, 1e-9);
+  const wrap = carrierKeys({ p: [[0, 0, 0, 0], [1, 0, 0, 0]], yaw: [[0, 170], [1, -170]] }, [0, 0, 0], 0, 30); near(wrap.yaw[wrap.yaw.length - 1][1], 190, 1e-6, 'unwrapped'); assert.ok(wrap.yaw.every(([, y]) => y >= 169.9 && y <= 190.1), 'never swings through 0');
 }
 console.log('director tests passed');

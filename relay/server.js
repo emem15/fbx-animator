@@ -124,7 +124,7 @@ function buildServer() {
     { object: z.string(), joints: z.array(z.object({ name: z.string(), parent: z.string().nullable().optional(), position: vec3, tail: vec3.optional(), bias: z.number().min(0.5).max(10).optional() })).min(2) });
 
   tool('set_transform',
-    'Set position, rotation (Euler XYZ degrees or quaternion xyzw) and/or scale of a node in local or world axes. Returns the node transform in both spaces. AXES: X is sideways (+X = right of a character that faces +Y), Y is forward, Z is up; rotation is Euler XYZ degrees about those axes (turning a character left/right = rotation about Z). Applies to top-level objects and to world space; bones and other child nodes use their own local axes. Every object is added facing +Y.',
+    'Set position, rotation (Euler XYZ degrees or quaternion xyzw) and/or scale of a node in local or world axes. Returns the node transform in both spaces. AXES: X is sideways (+X = right of a character that faces +Y), Y is forward, Z is up; rotation is Euler XYZ degrees about those axes (turning a character left/right = rotation about Z). Applies to top-level objects and to world space; bones and other child nodes use their own local axes. Every object is added facing +Y. A RIGGED character is moved by its skeleton: set_transform still places it (position/rotation in your axes); to move it over time use act.',
     { node: z.string(), position: vec3.optional(), rotation: vec3.optional(), quaternion: z.tuple([z.number(), z.number(), z.number(), z.number()]).optional(), scale: vec3.optional(), space: spaceEnum });
 
   tool('set_keyframe',
@@ -133,9 +133,10 @@ function buildServer() {
 
   // ---- scenes: one per scene of the script; each is saved in its own folder in the project ----
   tool('begin_scene',
-    'Start a new scene (one per scene of the script) and save the current one. The new scene is empty: add_assets what it needs, animate, direct the camera, add audio. Everything saves automatically into animations/<name>/. When all scenes are done the user presses Render video, which renders every scene in order into one video. Name: letters, digits, _ or -, max 40. If the project has work that is not in a scene yet, call name_scene first.',
+    'Start a new scene (one per scene of the script) and save the current one. THE WORLD STAYS: objects are loaded and rigged once and are NOT cleared. Before the first scene, arrange the whole environment once (add_assets for the city, props and every character, auto_rig the characters, place them with set_transform; hide what is not needed yet with set_visibility). begin_scene then starts a scene from that world, and every later scene starts from where the previous one ENDED (positions, facing, hidden things stay hidden), so only direct what moves: act, set_visibility to show or hide, camera, audio. The result lists where every object starts (position, facing, visible). Everything saves automatically into animations/<name>/. When all scenes are done the user presses Render video, which renders every scene in order. Name: letters, digits, _ or -, max 40. If there is animation that is not in a scene yet, call name_scene first (placing objects is fine).',
     { name: z.string().min(1).max(60) });
-  tool('open_scene', 'Open a saved scene to continue or fix it (the current scene is saved first). Assets are re-added from the project folder.', { name: z.string() });
+  tool('open_scene', 'Open a saved scene to continue or fix it (the current scene is saved first). The objects already in the viewport stay (nothing is cleared or reloaded): they move to the scene\'s start positions, its keys, camera, audio and subtitles are loaded. Only objects that were added after that scene was made are taken out; objects it needs that are not loaded are added from the project folder. Returns where every object starts.', { name: z.string() });
+  tool('get_scene_state', 'Where every object starts in the current scene (position and facing in your axes, visible, rigged), so you can continue from the current state without re-placing things. Characters first.', {});
   tool('list_scenes', 'List the scenes in order with object count, length, camera keys, audio cues, physics state, and the total length and frame count of the video.', {});
   tool('delete_scene', 'Delete a scene and its animation files.', { name: z.string() });
   tool('reorder_scenes', 'Set the order of the scenes (list every scene exactly once).', { order: z.array(z.string()).min(1) });
@@ -281,7 +282,7 @@ function buildServer() {
   const BATCHABLE = new Set([
     'list_library', 'add_assets', 'remove_asset', 'get_hierarchy', 'get_mesh_info', 'suggest_rig', 'auto_rig',
     'create_armature', 'list_animations', 'apply_clip', 'set_morph', 'reset_pose', 'set_transform', 'set_keyframe',
-    'clear_keyframes', 'set_clip', 'list_clips', 'seek', 'play', 'stop', 'name_scene',
+    'clear_keyframes', 'set_clip', 'list_clips', 'seek', 'play', 'stop', 'name_scene', 'get_scene_state',
     'camera_set_keys', 'camera_orbit', 'camera_clear', 'camera_get', 'set_render_settings', 'render_status',
     'begin_scene', 'open_scene', 'list_scenes', 'delete_scene', 'reorder_scenes', 'set_visibility', 'show_between', 'list_audio', 'set_audio', 'clear_audio', 'get_scene_audio', 'set_parent', 'get_parents', 'get_visemes', 'lip_sync', 'clear_lipsync', 'add_dialogue', 'add_subtitles', 'set_subtitle_style', 'list_subtitles', 'clear_subtitles', 'get_promo', 'set_promo',
     'set_physics', 'set_physics_world', 'simulate_physics', 'get_physics', 'clear_physics_bake',

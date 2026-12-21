@@ -381,3 +381,49 @@ export function emotionKeys(events, meshNames, ramp = 0.25) {
   }
   return out;
 }
+
+/* ---- carrier nodes: how a character is moved ---------------------------------------------------------------------------------------------
+   A skinned body follows its BONES, not the object that holds the mesh (three.js: "move the skeleton, not the mesh"). A rigged character is therefore
+   moved by its armature, the root of the bones. The armature starts at the identity (the bones are placed where the character stood when it was
+   rigged, pivot L0, facing yaw0). To put the character at position P facing `yaw` the armature needs  rotation Rz(yaw - yaw0)  and
+   position  P - Rz * L0  (a turn about the character, not about the world origin). All values here are in the user's axes. */
+const rotZ = (v, deg) => { const c = Math.cos(deg * D2R), s = Math.sin(deg * D2R); return [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]]; };
+/** Armature pose (user axes) that puts the character at P facing yaw: { p, yaw } (yaw relative to the rig-time facing). */
+export function carrierPose(L0, yaw0, P, yaw) {
+  const rel = wrap180(yaw - yaw0); const R = rotZ(L0, rel);
+  return { p: [P[0] - R[0], P[1] - R[1], P[2] - R[2]].map(r4), yaw: r4(rel) };
+}
+/** The character state (position, absolute yaw) a given armature pose stands for. */
+export function stateFromCarrier(L0, yaw0, pa, relYaw) {
+  const R = rotZ(L0, relYaw); return { p: [pa[0] + R[0], pa[1] + R[1], pa[2] + R[2]].map(r4), yaw: r4(wrap180(yaw0 + relYaw)) };
+}
+/**
+ * Absolute character keys ({p: [[t,x,y,z]], yaw: [[t,deg]]}, as objectKeys makes them) -> keys of the armature: {p, yaw} with yaw relative to the
+ * rig-time facing. During a turn the keys are made at least `fps` per second, because position and rotation are interpolated separately
+ * (a coarse key pair would swing the body round the world origin in between).
+ */
+export function carrierKeys(ok, L0, yaw0, fps = 30) {
+  const yk = []; // unwrap so interpolation takes the way the quaternion slerp takes
+  for (const [t, y] of ok.yaw) { let v = y; if (yk.length) { const prev = yk[yk.length - 1][1]; while (v - prev > 180) v -= 360; while (v - prev < -180) v += 360; } yk.push([t, v]); }
+  const at = (keys, t, i) => { // linear interpolation of keys [[t, ...v]] (component i or all)
+    if (!keys.length) return null; if (t <= keys[0][0]) return keys[0].slice(1); const n = keys.length;
+    if (t >= keys[n - 1][0]) return keys[n - 1].slice(1);
+    let lo = 0, hi = n - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (keys[m][0] <= t) lo = m; else hi = m; }
+    const a = keys[lo], b = keys[hi], u = b[0] === a[0] ? 0 : (t - a[0]) / (b[0] - a[0]); return a.slice(1).map((x, j) => x + (b[1 + j] - x) * u);
+  };
+  const base = [...new Set([...ok.p.map((k) => k[0]), ...yk.map((k) => k[0])])].sort((a, b) => a - b);
+  const times = [];
+  for (let i = 0; i < base.length; i++) {
+    times.push(base[i]);
+    if (i + 1 < base.length) {
+      const a = base[i], b = base[i + 1]; const dy = Math.abs(at(yk, b)[0] - at(yk, a)[0]);
+      if (dy > 1 && b - a > 1 / fps + 1e-9) { const n = Math.ceil((b - a) * fps); for (let j = 1; j < n; j++) times.push(a + ((b - a) * j) / n); }
+    }
+  }
+  const p = [], yaw = [];
+  for (const t of times) {
+    const P = at(ok.p, t), Y = at(yk, t)[0]; const rel = Y - yaw0; const R = rotZ(L0, rel);
+    p.push([r4(t), r4(P[0] - R[0]), r4(P[1] - R[1]), r4(P[2] - R[2])]); yaw.push([r4(t), r4(rel)]);
+  }
+  return { p, yaw };
+}

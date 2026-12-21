@@ -13,7 +13,7 @@ import { applyLinks, releaseAll, ownedCount, normalizeLink, addLink, removeLinkF
 import { normalizeCues, normalizeStyle, activeCue, drawCue, splitCue, shiftCues, toSRT } from './subtitles.js';
 import { decimateMesh, gather } from './decimate.js';
 import { resolveChannels, buildLipSync, envelopeFromSamples, voicedRange, VISEMES } from './lipsync.js';
-import { cleanAction, solveCharacter, objectKeys, expandPlacements, shotKeys, emotionKeys, findStops, cleanCustom, isLocomotion, BUILTIN_ACTIONS, SHOTS, EMOTIONS, FORMAT as PERF_FORMAT } from './director.js';
+import { carrierKeys, carrierPose, stateFromCarrier, cleanAction, solveCharacter, objectKeys, expandPlacements, shotKeys, emotionKeys, findStops, cleanCustom, isLocomotion, BUILTIN_ACTIONS, SHOTS, EMOTIONS, FORMAT as PERF_FORMAT } from './director.js';
 import { RENDER_DEFAULTS, cleanSettings, setupLighting, applyLighting, liveBox as liveBoxIn, makeResolver, applyTrack, fitLens, clipToThree } from './engine.js';
 
 /* ------------------------------------------------------------------ helpers */
@@ -922,6 +922,7 @@ function sceneObjects() {
       name: o.name, asset: e.rel, cat: e.cat, kind: e.kind, loadNames: o.userData.loadNames || null,
       transform: rj ? rj.at : rst ? { p: rst.p, q: rst.q, s: rst.s } : { p: o.position.toArray(), q: o.quaternion.toArray(), s: o.scale.toArray() },
       rig: rj && rg ? { joints: rj.joints, armature: rg.armature, bones: Object.fromEntries(rg.bones.map((b) => [b.standard, b.node])) } : null,
+      carrier: rj && rg && rest.get(rg.armature) ? { p: rest.get(rg.armature).p, q: rest.get(rg.armature).q, s: rest.get(rg.armature).s } : null, // where the skeleton starts this scene (a rigged body follows its bones)
       physics: scn.physics[o.name] || null,
     });
   }
@@ -947,6 +948,10 @@ function saveProject() {
     const scene = { format: 'fbx-animator-scene/1', name: proj.group, duration: +renderDuration().toFixed(3), settings: sceneSettings(), camera: camRaw, objects: sceneObjects(), audio: scn.audio, links: scn.links, subtitles: { cues: scn.subs }, physics: { world: scn.world, baked: scn.baked, stale: scn.stale }, performance: { clip: scn.perf.clip, camTimes: scn.perf.camTimes, seq: scn.perf.seq, collisions: scn.perf.collisions }, saved: stamp };
     if (writeIf(`${sceneDir()}/scene.json`, scene)) wrote++;
   } else {
+    if (root.children.length) { // the world is being arranged before the first scene: keep it, so a restart does not lose it
+      const world = { format: 'fbx-animator-world/1', name: null, duration: 0, settings: sceneSettings(), camera: camRaw, objects: sceneObjects(), physics: { world: scn.world } };
+      if (writeIf('animations/world.json', world)) wrote++;
+    }
     const camText = JSON.stringify({ format: 'fbx-animator-camera/1', settings: rcfg, keys: camRaw }); // older projects keep one global camera file
     if ((camRaw.length || proj.camLast) && camText !== proj.camLast && n.writeProjectFile('animations/camera.json', camText) === 'ok') proj.camLast = camText;
   }
@@ -1016,37 +1021,83 @@ $('#namebtn') && $('#namebtn').addEventListener('click', () => {
   try { const nm = setSceneName(inp.value); inp.value = ''; toast('Scene: ' + nm); } catch (err) { toast(err.message); }
 });
 
-// Empty the viewport and the per-scene state. Project-wide settings (size, fps) stay.
-function resetSceneContents() {
-  const keep = { width: rcfg.width, height: rcfg.height, fps: rcfg.fps };
-  clearScene(); camRaw = []; camKeys = []; rcfg = cleanSettings(keep, RENDER_DEFAULTS); camView = false;
+/* ---- the world and its scenes ----
+   Objects (the city, the characters, the props) are loaded and rigged ONCE and stay in the viewport. A scene only stores where every object starts, how
+   it moves (keys), the camera, sound and subtitles. begin_scene starts the next scene from the state the current one ended in; open_scene moves the objects
+   to a saved scene's start and loads its keys. Objects are never cleared between scenes, so nothing is re-loaded and Claude only has to move what moves. */
+const isArmature = (n) => rigs.some((r) => r.armature === n);
+/** Where every top-level node is, and whether it is shown, at the end of the current scene (the next scene starts from this). */
+function captureEndState() {
+  const out = new Map(); const c = renderClip(); const T = c ? Math.min(renderDuration(), c.duration) : 0;
+  restPose(); if (c && T > 0) sample(c, T);
+  for (const o of root.children) out.set(o.name, { p: o.position.toArray(), q: o.quaternion.toArray(), s: o.scale.toArray(), visible: o.visible });
+  restPose(); return out;
+}
+/** Characters keep their measured height, strides and custom actions from scene to scene; their action lists start empty. */
+function carryPerf(old) {
+  const p = newPerf(); p.collisions = old.collisions;
+  for (const [n, C] of Object.entries(old.chars || {})) if (nodes.has(n)) p.chars[n] = { character: n, blocks: [], custom: JSON.parse(JSON.stringify(C.custom || {})), profile: { height: C.profile.height, strides: { ...(C.profile.strides || {}) } }, dirty: true, written: false };
+  return p;
+}
+/** Clear what belongs to ONE scene (keys, camera, sound, subtitles, parent links, action lists). The objects, rigs, colliders and lights stay. */
+function resetSceneAnimation() {
+  const old = scn; perfPlans.clear();
+  for (const k of Object.keys(clips)) delete clips[k];
+  activeClip = null; curTime = 0; playing = false; camRaw = []; camKeys = []; camView = false;
   const cb = $('#camview'); if (cb) cb.checked = false;
-  scn = newScn(); camBackground(); lightsFor(); buildLibrary(); refresh(); syncAnimUI(); syncCamUI();
+  rcfg = { ...rcfg, clip: RENDER_DEFAULTS.clip, duration: RENDER_DEFAULTS.duration };
+  scn = { ...newScn(), physics: old.physics, world: old.world, perf: carryPerf(old.perf) };
+  restPose(); camBackground(); lightsFor(); syncCamUI(); syncAnimUI();
+}
+/** Make `state` (from captureEndState) this scene's start: rest poses, and objects that were hidden stay hidden (a visibility key at 0). */
+function applyStartState(state) {
+  let hid = 0;
+  for (const [n, st] of state) {
+    const o = nodes.get(n); if (!o || o.parent !== root) continue;
+    rest.set(n, { p: st.p.slice(), q: st.q.slice(), s: st.s.slice() });
+    if (!st.visible && !isArmature(n)) { const c = ensureClip('Main'); const tr = trackOf(c, n); tr.v ??= []; put(tr.v, [0, 0]); hid++; }
+  }
+  restPose(); if (hid) seek(0); else root.updateMatrixWorld(true);
+  syncAnimUI(); refreshFields();
+}
+const shownAtStart = (name) => { const c = renderClip(); const tr = c && c.tracks[name]; return tr && tr.v && tr.v.length ? stepKey(tr.v, 0) > 0.5 : true; };
+/** Where everything starts in the current scene (user axes): so Claude continues from the current state instead of re-placing everything. */
+function worldReport(limit = 80) {
+  const list = [];
+  for (const o of root.children) {
+    if (isArmature(o.name) || !hasMesh(o)) continue;
+    const rigged = !!carrierInfo(o.name); const st = charStart(o.name);
+    list.push({ name: o.name, ...(rigged ? { rigged: true } : {}), visible: shownAtStart(o.name), position: r3(st.p), facing: +st.yaw.toFixed(1) });
+  }
+  list.sort((x, y) => (y.rigged ? 1 : 0) - (x.rigged ? 1 : 0));
+  return { objects: list.slice(0, limit), ...(list.length > limit ? { more_objects: list.length - limit } : {}), note: 'Start of this scene in your axes (X right, Y forward, Z up; facing 0 = +Y). Objects stay where they are until you move or hide them.' };
 }
 function requireProject() {
   if (!proj || !native()) throw new Error('Scenes are saved in a project folder: open a zip (and pick a folder) or use Open folder first.');
   if (proj.restoring) throw new Error('The project is still loading. Try again in a moment.');
 }
+const forgetSceneFiles = () => { proj.last.clear(); proj.written.clear(); proj.loaded.clear(); proj.trackOwner.clear(); proj.perfFiles = new Map(); };
 function beginScene(raw) {
   requireProject();
   const name = cleanSceneName(raw); if (!name) throw new Error('Give the scene a short name, for example Lobby_Heist (letters, digits, _ or -).');
   if (proj.scenes.includes(name)) throw new Error(`Scene "${name}" already exists. Use open_scene to continue it.`);
-  if (!proj.group && (root.children.length || Object.keys(clips).length)) throw new Error('The current work is not in a scene yet. Call name_scene to name it first, then begin_scene for the next one.');
+  if (!proj.group && collectByObject().size) throw new Error('There is animation that is not in a scene yet. Call name_scene to keep it as a scene, then begin_scene for the next one. (Placing objects before the first scene is fine: that is the world the first scene starts from.)');
   saveProject();
-  resetSceneContents();
-  proj.group = name; proj.scenes.push(name); proj.needsName = false;
-  proj.last.clear(); proj.written.clear(); proj.loaded.clear(); proj.trackOwner.clear();
+  const first = !proj.scenes.length; const state = captureEndState();
+  resetSceneAnimation(); applyStartState(state);
+  proj.group = name; proj.scenes.push(name); proj.needsName = false; forgetSceneFiles();
+  try { native().deleteProjectFile('animations/world.json'); } catch { /* the first scene replaces it */ }
   saveProject(); showNameBox(); setProjLabel();
-  return { scene: name, order: proj.scenes.indexOf(name) + 1, note: 'Empty scene. add_assets, animate, set the camera; it saves automatically. Call begin_scene again for the next scene of the script.' };
+  return { scene: name, order: proj.scenes.indexOf(name) + 1, ...worldReport(), note: (first ? 'First scene: it starts from the world as you arranged it. ' : 'Everything stays where the previous scene left it (hidden things stay hidden). ') + 'Direct only what moves: act, set_visibility to show or hide, set the camera. It saves automatically. Call begin_scene again for the next scene.' };
 }
 async function openScene(raw) {
   requireProject();
   const name = cleanSceneName(raw); if (!proj.scenes.includes(name)) throw new Error(`No scene "${name}". Call list_scenes.`);
-  if (name === proj.group) return { scene: name, already_open: true };
-  saveProject(); resetSceneContents();
-  proj.group = name; proj.last.clear(); proj.written.clear(); proj.loaded.clear(); proj.trackOwner.clear(); proj.restoring = true;
-  await restoreScene(name);
-  return { scene: name, objects: root.children.filter((o) => !/__Armature$/.test(o.name)).map((o) => o.name), duration: renderDuration() };
+  if (name === proj.group) return { scene: name, already_open: true, ...worldReport() };
+  saveProject(); resetSceneAnimation();
+  proj.group = name; forgetSceneFiles(); proj.restoring = true;
+  await restoreScene(name, { inPlace: true });
+  return { scene: name, duration: +renderDuration().toFixed(2), ...worldReport() };
 }
 function readJson(rel) { const n = native(); try { const t = n.readProjectFile(rel); return t ? JSON.parse(t) : null; } catch { return null; } }
 function sceneInfo(name) {
@@ -1066,7 +1117,7 @@ function deleteScene(raw) {
   const n = native(); const files = JSON.parse(n.listProject()).map((f) => f.path).filter((p) => p.startsWith(`animations/${name}/`) && p.endsWith('.json'));
   files.forEach((f) => n.deleteProjectFile(f));
   proj.scenes = proj.scenes.filter((s) => s !== name);
-  if (proj.group === name) { resetSceneContents(); proj.group = null; proj.last.clear(); proj.written.clear(); proj.loaded.clear(); proj.trackOwner.clear(); }
+  if (proj.group === name) { resetSceneAnimation(); proj.group = null; forgetSceneFiles(); }
   saveProject(); setProjLabel();
   return { deleted: name, removed_files: files.length, scenes: proj.scenes };
 }
@@ -1100,17 +1151,18 @@ async function openProjectScene() {
   }
 }
 
-async function restoreScene(name) {
+async function restoreScene(name, { inPlace = false } = {}) { // inPlace: the objects already in the viewport are reused (open_scene); otherwise they are loaded
   const n = native(); if (!n || !proj) return;
   const p = proj; p.restoring = true;
   try {
     let files = []; try { files = JSON.parse(n.listProject()); } catch {}
     const dir = sceneDir(name);
-    const sj = name ? readJson(`${dir}/scene.json`) : null;
+    const sj = name ? readJson(`${dir}/scene.json`) : readJson('animations/world.json'); // before the first scene the arranged world is in world.json
     if (sj) {
       rcfg = cleanSettings({ ...(sj.settings || {}), width: rcfg.width, height: rcfg.height, fps: rcfg.fps }, RENDER_DEFAULTS);
       camRaw = Array.isArray(sj.camera) ? sj.camera : []; camKeys = camRaw.length ? normalizeKeys(camRaw) : [];
-      scn = { ...newScn(), audio: Array.isArray(sj.audio) ? sj.audio : [], links: cleanLinks(sj.links), subs: cleanSubs(sj.subtitles && sj.subtitles.cues), physics: {}, world: (sj.physics && sj.physics.world) || {}, baked: !!(sj.physics && sj.physics.baked), stale: !!(sj.physics && sj.physics.stale) };
+      const base = inPlace ? scn : newScn();
+      scn = { ...base, audio: Array.isArray(sj.audio) ? sj.audio : [], links: cleanLinks(sj.links), subs: cleanSubs(sj.subtitles && sj.subtitles.cues), physics: inPlace ? base.physics : {}, world: (sj.physics && sj.physics.world) || (inPlace ? base.world : {}), baked: !!(sj.physics && sj.physics.baked), stale: !!(sj.physics && sj.physics.stale) };
       if (sj.performance) { scn.perf.clip = sj.performance.clip || null; scn.perf.camTimes = Array.isArray(sj.performance.camTimes) ? sj.performance.camTimes : []; scn.perf.seq = +sj.performance.seq || 0; scn.perf.collisions = sj.performance.collisions !== false; }
       lightsFor();
     } else if (!name) {
@@ -1152,9 +1204,15 @@ async function restoreScene(name) {
         const rig = rec && rec.rig;
         if (rig && Array.isArray(rig.joints) && rig.joints.length && !hasRig(o)) createArmature(o.name, rig.joints, rig);
         else if (d && Array.isArray(d.rig) && d.rig.length && !hasRig(o)) createArmature(o.name, d.rig);
+        if (rec && rec.carrier && carrierInfo(o.name)) { const a = nodes.get(carrierInfo(o.name).node); a.position.fromArray(rec.carrier.p); a.quaternion.fromArray(rec.carrier.q); a.scale.fromArray(rec.carrier.s); rest.set(a.name, { p: rec.carrier.p.slice(), q: rec.carrier.q.slice(), s: rec.carrier.s.slice() }); a.updateMatrixWorld(true); } // where the skeleton starts this scene
+        else if (inPlace && rec && carrierInfo(o.name)) { const a = nodes.get(carrierInfo(o.name).node); a.position.set(0, 0, 0); a.quaternion.set(0, 0, 0, 1); a.scale.set(1, 1, 1); rest.set(a.name, { p: [0, 0, 0], q: [0, 0, 0, 1], s: [1, 1, 1] }); a.updateMatrixWorld(true); } // a scene saved without a skeleton position starts at the rigged spot
         if (rec && rec.physics) { scn.physics[o.name] = rec.physics; if (rec.physics.collider === false || rec.physics.margin != null) { try { buildShell(o); } catch { /* shell is optional */ } } }
       } catch (err) { notes.push(`${oname}: ${err.message}`); }
       await sleep(MEM.gap + 20);
+    }
+    if (inPlace && sj && Array.isArray(sj.objects)) { // objects that were added after this scene was made are not part of it: take them out of the viewport (opening a later scene brings them back)
+      const keep = new Set(sj.objects.map((o) => o.name));
+      for (const o of [...root.children]) if (!isArmature(o.name) && hasMesh(o) && lib.find((x) => x.node === o.name) && !keep.has(o.name)) { try { removeAsset(o.name); notes.push(`${o.name} is not part of this scene`); } catch (err) { notes.push(`${o.name}: ${err.message}`); } }
     }
     const perfRe = new RegExp('^' + dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/[^/]+\\.perf\\.json$', 'i'); proj.perfFiles = new Map();
     for (const f of files) if (perfRe.test(f.path)) { const d = readJson(f.path); if (d && nodes.has(d.character) && loadPerfFile(d)) proj.perfFiles.set(d.character, f.path); }
@@ -1328,9 +1386,13 @@ async function buildProjectPackage(opt = {}, step = () => {}) {
       const other = [...seen.keys()].filter((k) => k !== clipName); if (other.length) notes.push(`${name}: clip(s) ${other.join(', ')} are not rendered (only "${clipName}" plays; set_render_settings clip chooses it)`);
     }
     const frames = Math.max(1, Math.round(sj.duration * fps)); const id = `${String(i + 1).padStart(3, '0')}_${name}`;
-    const recipe = { format: 'fbx-animator-scene/1', id, name, duration: sj.duration, settings: sj.settings || {}, objects: (sj.objects || []).map(({ physics, ...o }) => o), clip: clipName ? merged : null, camera: normalizeKeys(sj.camera), links: cleanLinks(sj.links) };
+    // an object that is hidden for the whole scene (a visibility key at 0 and no key that shows it) is left out of the render package: it costs memory and is never seen
+    const hiddenAll = (o) => { const tr = merged.tracks[o.name]; return !!(tr && tr.v && tr.v.length && tr.v.every((k) => k[1] < 0.5)); };
+    const sceneObjs = (sj.objects || []).filter((o) => !hiddenAll(o));
+    for (const o of (sj.objects || [])) if (!sceneObjs.includes(o)) { delete merged.tracks[o.name]; if (o.rig) { delete merged.tracks[o.rig.armature]; for (const b of Object.values(o.rig.bones || {})) delete merged.tracks[b]; } }
+    const recipe = { format: 'fbx-animator-scene/1', id, name, duration: sj.duration, settings: sj.settings || {}, objects: sceneObjs.map(({ physics, ...o }) => o), clip: clipName ? merged : null, camera: normalizeKeys(sj.camera), links: cleanLinks(sj.links) };
     files[`scenes/${id}/scene.json`] = strToU8(JSON.stringify(recipe));
-    for (const o of sj.objects) { assetRels.add(o.asset); cats.add(o.cat); }
+    for (const o of sceneObjs) { assetRels.add(o.asset); cats.add(o.cat); }
     for (const c of sj.audio || []) audio.push({ file: 'audio/' + c.file, start: +(start / fps + c.start).toFixed(4), volume: c.volume, fade_in: c.fade_in, fade_out: c.fade_out, end: c.end == null ? null : +(start / fps + c.end).toFixed(4), loop: !!c.loop });
     { const end = (start + frames) / fps; for (const c of shiftCues(cleanSubs(sj.subtitles && sj.subtitles.cues), start / fps)) if (c.start < end) subsOut.push({ ...c, end: Math.min(c.end, +end.toFixed(3)) }); }
     scenesOut.push({ id, name, path: `scenes/${id}/scene.json`, duration: sj.duration, frames, start_frame: start, shadows: !(sj.settings && sj.settings.shadows === false) });
@@ -2207,12 +2269,32 @@ function perfUpm() {
   const hs = Object.values(scn.perf.chars).map((c) => c.profile.height).filter((h) => h > 0).sort((a, b) => a - b);
   return hs.length ? (hs[hs.length >> 1] > 20 ? 100 : 1) : unitsPerMeter();
 }
+/** How a character is moved. A skinned body follows its BONES, not the object that holds the mesh, so a rigged character is moved by its armature
+ *  (turning about the point it was rigged at); anything else is moved by itself. L0 / yaw0: where the character stood and faced when it was rigged. */
+function carrierInfo(name) {
+  const rg = rigOf(name), rj = rigJoints.get(name); if (!rg || !rj || !Array.isArray(rj.joints) || !rj.joints.length) return null;
+  const hips = rj.joints.find((j) => j.name === 'Hips') || rj.joints.find((j) => !j.parent) || rj.joints[0];
+  return { node: rg.armature, L0: uV([hips.position[0], rj.at.p[1], hips.position[2]]), yaw0: eulDeg(new Q().fromArray(uQ(rj.at.q)))[2] };
+}
+/** Where a character starts the scene (its rest pose), in the user's axes: { p, yaw }. */
+function charStart(name) {
+  const ci = carrierInfo(name);
+  if (ci) { const r = rest.get(ci.node); const s = stateFromCarrier(ci.L0, ci.yaw0, r ? uV(r.p) : [0, 0, 0], r ? eulDeg(new Q().fromArray(uQ(r.q)))[2] : 0); return { p: s.p, yaw: s.yaw }; }
+  const r = rest.get(name); return r ? { p: uV(r.p), yaw: eulDeg(new Q().fromArray(uQ(r.q)))[2] } : { p: [0, 0, 0], yaw: 0 };
+}
+/** Put a rigged character at P (user axes) facing yaw, as its rest pose. */
+function placeCharacterRest(name, P, yaw) {
+  const ci = carrierInfo(name); if (!ci) throw new Error(`"${name}" is not rigged.`);
+  const a = nodes.get(ci.node); const c = carrierPose(ci.L0, ci.yaw0, P, yaw);
+  const pe = uV(c.p), qe = uQ(new Q().setFromEuler(eul([0, 0, c.yaw])).toArray());
+  a.position.fromArray(pe); a.quaternion.fromArray(qe); rest.set(a.name, { p: pe, q: qe, s: (rest.get(a.name) || { s: [1, 1, 1] }).s }); a.updateMatrixWorld(true);
+}
 /** What the app knows about a character: height, rig, measured strides, where it starts (its rest pose, in the user's axes). */
 function perfProfile(name) {
   const P = perfOf(name).profile; const o = nodes.get(name);
   if (!(P.height > 0)) { restPose(); const b = liveBoxIn(root, o); P.height = Math.max(1e-3, b.max.y - b.min.y); }
   P.rigged = !!rigOf(name); P.strides ??= {};
-  const r = rest.get(name); P.initial = r ? { p: uV(r.p), yaw: eulDeg(new Q().fromArray(uQ(r.q)))[2] } : { p: [0, 0, 0], yaw: 0 };
+  P.initial = charStart(name);
   return P;
 }
 async function libClips() {
@@ -2289,9 +2371,10 @@ function applyCustom(name, pl, c) {
 async function writeChar(name, sol) {
   const c = perfClip(); const P = perfOf(name).profile; activeClip = c.name;
   clearOwned(name, c);
-  const ok = objectKeys(sol, P.initial); const tr = trackOf(c, name);
-  tr.p = ok.p.map(([t, x, y, z]) => [t, ...uV([x, y, z])]);
-  tr.q = ok.yaw.map(([t, yaw]) => [t, ...uQ(new Q().setFromEuler(eul([0, 0, yaw])).toArray())]);
+  const ok = objectKeys(sol, P.initial); const ci = carrierInfo(name);
+  const ck = ci ? carrierKeys(ok, ci.L0, ci.yaw0, c.fps || 30) : { p: ok.p, yaw: ok.yaw }; const tr = trackOf(c, ci ? ci.node : name); // a rigged body is moved by its armature
+  tr.p = ck.p.map(([t, x, y, z]) => [t, ...uV([x, y, z])]);
+  tr.q = ck.yaw.map(([t, yaw]) => [t, ...uQ(new Q().setFromEuler(eul([0, 0, yaw])).toArray())]);
   for (const pl of expandPlacements(sol)) {
     if (pl.kind === 'clip') await applyClip({ character: name, clip: pl.name, as: c.name, start: pl.start, speed: pl.speed, blend: pl.blend, mode: 'merge', in_place: pl.inPlace, carry_position: !pl.inPlace });
     else applyCustom(name, pl, c);
@@ -2547,7 +2630,13 @@ const commands = {
   set_morph: (a) => setMorph(a),
   reset_pose: () => { restPose(); refreshFields(); return { ok: true }; },
   set_transform: (a) => {
-    const o = find(a.node); setTransform(a.node, engineArgs(a, a.node));
+    const o = find(a.node);
+    if (o.parent === root && carrierInfo(a.node) && (a.position || a.rotation || a.quaternion)) { // a rigged body follows its skeleton, so the skeleton is what moves
+      const cur = charStart(a.node); const yaw = a.quaternion ? eulDeg(new Q().fromArray(a.quaternion))[2] : a.rotation ? a.rotation[2] : cur.yaw;
+      placeCharacterRest(a.node, a.position ? [a.position[0], a.position[1], a.position[2] ?? cur.p[2]] : cur.p, yaw); restPose(); refreshFields();
+      const now = charStart(a.node); return { node: a.node, rigged: true, position: r3(now.p), facing: +now.yaw.toFixed(1), note: 'A rigged character is moved by its skeleton. To move it over time use act (walk, place, turn ...).' };
+    }
+    setTransform(a.node, engineArgs(a, a.node));
     if (o.parent === root) rest.set(o.name, { p: o.position.toArray(), q: o.quaternion.toArray(), s: o.scale.toArray() }); // placing a top-level object moves its rest pose
     refreshFields(); return readTransform(o, true);
   },
@@ -2564,6 +2653,7 @@ const commands = {
     return { node: o.name, clip: c.name, visibility_keys: tr.v, note: 'Hidden before start' + (a.end != null ? ' and after end' : '') + '. Hidden objects are not drawn and have no collider.' };
   },
   begin_scene: (a) => beginScene(a.name),
+  get_scene_state: () => ({ scene: proj ? proj.group : null, ...worldReport(200) }),
   open_scene: (a) => openScene(a.name),
   list_scenes: () => listScenes(),
   delete_scene: (a) => deleteScene(a.name),

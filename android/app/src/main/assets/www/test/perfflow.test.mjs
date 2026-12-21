@@ -31,10 +31,12 @@ const safe = mk('Safe', { pos: [-2, 0, 3] }); for (const n of [vinnie, safe, arm
 const nodes = new Map([vinnie, safe, arm, hips, rarm, face].map((n) => [n.name, n]));
 const rest = new Map([['Vinnie', { p: [0, 0, 0], q: [0, 0, 0, 1], s: [1, 1, 1] }], ['hips', { p: [0, 1, 0], q: [0, 0, 0, 1], s: [1, 1, 1] }], ['rarm', { p: [0, 0, 0], q: [0, 0, 0, 1], s: [1, 1, 1] }]]);
 const rig = { object: 'Vinnie', armature: 'Vinnie__Armature', bones: [{ standard: 'Hips', node: 'hips' }, { standard: 'RightArm', node: 'rarm' }] };
+const rigJoints = new Map([['Vinnie', { joints: [{ name: 'Hips', parent: null, position: [0, 1, 0] }], at: { p: [0, 0, 0], q: [0, 0, 0, 1], s: [1, 1, 1] } }]]);
+rest.set('Vinnie__Armature', { p: [0, 0, 0], q: [0, 0, 0, 1], s: [1, 1, 1] });
 const clips = {}; const scn = { audio: [], subs: [], physics: {}, world: {}, baked: false, links: [], perf: { clip: null, chars: {}, camTimes: [], seq: 0, pending: false, collisions: true, report: null } };
 const LIB = { walk: 1, idle: 3, wave: 1.5 };
 const ctx = {
-  scn, nodes, root, rest, clips, lib: [], D2R, Q, V3, eul, eulDeg, uV, uQ, uS, mergeTrack,
+  scn, nodes, root, rest, rigJoints, clips, lib: [], D2R, Q, V3, eul, eulDeg, uV, uQ, uS, mergeTrack,
   topName: (n) => (n === 'Vinnie__Armature' ? 'Vinnie' : n), rigOf: (n) => (n === 'Vinnie' ? rig : undefined),
   restPose() {}, liveBoxIn: () => ({ max: { y: 1.8 }, min: { y: 0 } }), unitsPerMeter: () => 1,
   listAnimations: async () => ({ clips: Object.entries(LIB).map(([name, duration]) => ({ name, duration })), single_file_clips: [] }),
@@ -79,9 +81,9 @@ assert.deepEqual(rep.pushed, [{ object: 'Safe', moved_by: [0, 0.4, 0] }].filter(
 assert.equal(H.sims, 2);
 const c = clips.Main; assert.ok(c, 'clip created'); assert.equal(A.activeClip(), 'Main');
 // the object carries the travel: last position key is where it was stopped (user axes -> engine axes)
-const pk = c.tracks.Vinnie.p; const last = pk[pk.length - 1]; const stopUser = walk.stop.p; near(last[1], -stopUser[0]); near(last[2], stopUser[2]); near(last[3], stopUser[1]);
+const pk = c.tracks.Vinnie__Armature.p; const last = pk[pk.length - 1]; const stopUser = walk.stop.p; near(last[1], -stopUser[0]); near(last[2], stopUser[2]); near(last[3], stopUser[1]);
 for (let i = 1; i < pk.length; i++) assert.ok(pk[i][0] > pk[i - 1][0], 'position keys sorted');
-const yawKeys = c.tracks.Vinnie.q; assert.ok(yawKeys.length >= 2); assert.equal(yawKeys[0][0], 0);
+const yawKeys = c.tracks.Vinnie__Armature.q; assert.ok(yawKeys.length >= 2); assert.equal(yawKeys[0][0], 0);
 // library clips: idle before the first action, walk cycles until the stop, idle after, then the turn
 const marks = H.applied.map((x, i) => (x.sim ? i : -1)).filter((i) => i >= 0); assert.equal(marks.length, 2);
 const firstWrite = H.applied.slice(0, marks[0]); assert.ok(firstWrite.some((x) => x.clip === 'walk' && x.start > walk.stop.t), 'before the stop was known the walk ran to its target');
@@ -120,7 +122,7 @@ const file = A.perfFile('Vinnie'); assert.equal(file.format, 'fbx-animator-perfo
 scn.perf.chars = {}; assert.equal(A.loadPerfFile(file), true); assert.equal(scn.perf.chars.Vinnie.blocks[0].id, 'a1'); assert.equal(A.loadPerfFile({ format: 'x' }), false);
 await assert.rejects(() => A.removeActionCmd({ character: 'Vinnie' }), /all:true/);
 const rm = await A.removeActionCmd({ character: 'Vinnie', all: true }); assert.equal(rm.remaining, 0);
-scn.perf.pending = true; await A.getPerformanceCmd({}); assert.equal(clips.Main.tracks.Vinnie.p.length, 0, 'a character with no actions gives its body back');
+scn.perf.pending = true; await A.getPerformanceCmd({}); assert.equal(clips.Main.tracks.Vinnie__Armature.p.length, 0, 'a character with no actions gives its body back');
 
 // ---------------------------------------------------------------- 5. commands that look at the scene apply pending actions first
 await A.actCmd({ character: 'Vinnie', action: 'idle', duration: 1 }); assert.equal(scn.perf.pending, true);
