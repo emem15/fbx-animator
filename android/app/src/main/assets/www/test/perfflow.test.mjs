@@ -38,7 +38,7 @@ const LIB = { walk: 1, idle: 3, wave: 1.5 };
 const ctx = {
   scn, nodes, root, rest, rigJoints, clips, lib: [], D2R, Q, V3, eul, eulDeg, uV, uQ, uS, mergeTrack,
   topName: (n) => (n === 'Vinnie__Armature' ? 'Vinnie' : n), rigOf: (n) => (n === 'Vinnie' ? rig : undefined),
-  restPose() {}, liveBoxIn: () => ({ max: { y: 1.8 }, min: { y: 0 } }), unitsPerMeter: () => 1,
+  holdStartBones: () => 0, startBonesOf: () => null, restPose() {}, liveBoxIn: () => ({ max: { y: 1.8 }, min: { y: 0 } }), unitsPerMeter: () => 1,
   listAnimations: async () => ({ clips: Object.entries(LIB).map(([name, duration]) => ({ name, duration })), single_file_clips: [] }),
   findClipSource: async (n) => ({ ac: { duration: LIB[n], tracks: [] }, s: { hipsRest: [0, 1, 0] } }),
   convertClip: () => ({ tracks: { hips: { p: [[0, 0, 1, 0], [1, 0, 1, 1.4]], q: [] } } }),

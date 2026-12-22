@@ -1002,6 +1002,7 @@ function saveProject() {
   const n = native(); if (!n || !proj || proj.restoring) return;
   const stamp = new Date().toISOString();
   let wrote = 0;
+  if (proj.group && !playing && root.children.length) { const st = captureEndState(); if (writeIf(`${sceneDir()}/end.json`, endJson(st))) wrote++; if (activeClip) seek(curTime); } // last pose of this scene, the start of the next
   wrote += saveWorld(); // the world file: arranged before the first scene, fixed afterwards (new objects are appended)
   if (proj.group) {
     const scene = { format: 'fbx-animator-scene/2', name: proj.group, duration: +renderDuration().toFixed(3), settings: sceneSettings(), camera: camRaw, objects: slimObjects(), audio: scn.audio, links: scn.links, subtitles: { cues: scn.subs }, physics: { world: scn.world, baked: scn.baked, stale: scn.stale }, performance: { clip: scn.perf.clip, camTimes: scn.perf.camTimes, seq: scn.perf.seq, collisions: scn.perf.collisions }, saved: stamp };
@@ -1085,8 +1086,44 @@ const isArmature = (n) => rigs.some((r) => r.armature === n);
 function captureEndState() {
   const out = new Map(); const c = renderClip(); const T = c ? Math.min(renderDuration(), c.duration) : 0;
   restPose(); if (c && T > 0) sample(c, T);
-  for (const o of root.children) out.set(o.name, { p: o.position.toArray(), q: o.quaternion.toArray(), s: o.scale.toArray(), visible: o.visible });
+  for (const o of root.children) {
+    const e = { p: o.position.toArray(), q: o.quaternion.toArray(), s: o.scale.toArray(), visible: o.visible };
+    const rg = rigs.find((r) => r.object === o.name); if (rg) { const b = bonesAtSample(rg.armature); if (Object.keys(b).length) e.bones = b; } // the pose of the character at the last frame
+    out.set(o.name, e);
+  }
   restPose(); return out;
+}
+const r6 = (x) => +x.toFixed(6);
+/** Bones whose pose differs from their rest pose in the CURRENT (sampled) pose: { node: { p?, q?, s? } } in local engine space. */
+function bonesAtSample(armName) {
+  const a = nodes.get(armName); const out = {}; if (!a) return out; const same = (x, y) => x.every((v, i) => Math.abs(v - y[i]) < 1e-4);
+  a.traverse((n) => {
+    if (n === a) return; const r = rest.get(n.name); if (!r) return; const e = {};
+    const p = n.position.toArray(), q = n.quaternion.toArray(), sc = n.scale.toArray();
+    if (!same(p, r.p)) e.p = p.map(r6); if (!same(q, r.q)) e.q = q.map(r6); if (!same(sc, r.s)) e.s = sc.map(r6);
+    if (e.p || e.q || e.s) out[n.name] = e;
+  });
+  return out;
+}
+/** The end of a scene as a file (animations/<scene>/end.json): where every object is, whether it is shown, and the pose of every character at the last frame. The next scene starts from it. */
+const endJson = (state) => ({ format: 'fbx-animator-end/1', scene: proj.group, duration: +renderDuration().toFixed(3), objects: Object.fromEntries([...state].map(([n, st]) => [n, { p: st.p.map(r6), q: st.q.map(r6), s: st.s.map(r6), visible: st.visible, ...(st.bones ? { bones: st.bones } : {}) }])) });
+const prevSceneOf = (name) => { const i = proj ? proj.scenes.indexOf(name) : -1; return i > 0 ? proj.scenes[i - 1] : null; };
+function readEnd(scene) { if (!scene) return null; const j = readJson(`animations/${scene}/end.json`); return j && j.objects ? new Map(Object.entries(j.objects)) : null; }
+const startBonesOf = (name) => { const st = typeof proj !== 'undefined' && proj && proj.start && proj.start.get(name); return (st && st.bones) || null; };
+/** Start a character's bones from the previous scene's last pose: the pose is held, and eases into the first key of the scene's own animation (0.3 s) so there is no pop. */
+function holdStartBones(name, c, bones) {
+  if (!bones) return 0; let n = 0; const EASE = 0.3;
+  for (const [bn, v] of Object.entries(bones)) {
+    if (!nodes.has(bn)) continue; const tr = trackOf(c, bn);
+    for (const k of ['p', 'q', 's']) {
+      if (!v[k]) continue; const arr = (tr[k] ??= []);
+      if (!arr.length) { arr.push([0, ...v[k]]); n++; continue; }
+      const t1 = arr[0][0]; if (t1 <= 1e-3) continue;
+      const bt = Math.max(0, t1 - EASE); const head = [[0, ...v[k]]]; if (bt > 1e-3) head.push([bt, ...v[k]]);
+      arr.unshift(...head); n++;
+    }
+  }
+  return n;
 }
 /** Characters keep their measured height, strides and custom actions from scene to scene; their action lists start empty. */
 function carryPerf(old) {
@@ -1110,6 +1147,7 @@ function applyStartState(state) {
   for (const [n, st] of state) {
     const o = nodes.get(n); if (!o || o.parent !== root) continue;
     rest.set(n, { p: st.p.slice(), q: st.q.slice(), s: st.s.slice() });
+    if (st.bones && !isArmature(n)) holdStartBones(n, ensureClip('Main'), st.bones);
     if (!st.visible && !isArmature(n)) { const c = ensureClip('Main'); const tr = trackOf(c, n); tr.v ??= []; put(tr.v, [0, 0]); hid++; }
   }
   restPose(); if (hid) seek(0); else root.updateMatrixWorld(true);
@@ -1140,17 +1178,17 @@ function beginScene(raw) {
   saveProject();
   { const w = readWorld(); if (w && !w.fixed) { w.fixed = true; proj.world = w; proj.last.delete(WORLD_REL); writeIf(WORLD_REL, w); } } // from the first scene on, the world file never changes
   const first = !proj.scenes.length; const state = captureEndState();
-  resetSceneAnimation(); applyStartState(state);
+  resetSceneAnimation(); proj.start = state; applyStartState(state);
   proj.group = name; proj.scenes.push(name); proj.needsName = false; forgetSceneFiles();
   saveProject(); showNameBox(); setProjLabel();
-  return { scene: name, order: proj.scenes.indexOf(name) + 1, ...worldReport(), note: (first ? 'First scene: it starts from the world as you arranged it. ' : 'Everything stays where the previous scene left it (hidden things stay hidden). ') + 'Direct only what moves: act, set_visibility to show or hide, set the camera. It saves automatically. Call begin_scene again for the next scene.' };
+  return { scene: name, order: proj.scenes.indexOf(name) + 1, ...worldReport(), note: (first ? 'First scene: it starts from the world as you arranged it. ' : 'Everything starts exactly as the previous scene ENDED (its last position and last pose of every object and character, saved in that scene\'s end.json): hidden things stay hidden, characters keep their last pose. ') + 'Direct only what moves: act, set_visibility to show or hide, set the camera. It saves automatically. Call begin_scene again for the next scene.' };
 }
 async function openScene(raw) {
   requireProject();
   const name = cleanSceneName(raw); if (!proj.scenes.includes(name)) throw new Error(`No scene "${name}". Call list_scenes.`);
   if (name === proj.group) return { scene: name, already_open: true, ...worldReport() };
   saveProject(); resetSceneAnimation();
-  proj.group = name; forgetSceneFiles(); proj.restoring = true;
+  proj.group = name; forgetSceneFiles(); proj.restoring = true; proj.start = readEnd(prevSceneOf(name));
   await restoreScene(name, { inPlace: true });
   return { scene: name, duration: +renderDuration().toFixed(2), ...worldReport() };
 }
@@ -1208,7 +1246,7 @@ async function openProjectScene() {
 
 async function restoreScene(name, { inPlace = false } = {}) { // inPlace: the objects already in the viewport are reused (open_scene); otherwise they are loaded
   const n = native(); if (!n || !proj) return;
-  const p = proj; p.restoring = true;
+  const p = proj; p.restoring = true; if (name) p.start = readEnd(prevSceneOf(name)); else p.start = null;
   try {
     let files = []; try { files = JSON.parse(n.listProject()); } catch {}
     const dir = sceneDir(name);
@@ -2441,6 +2479,7 @@ async function writeChar(name, sol) {
     if (pl.kind === 'clip') await applyClip({ character: name, clip: pl.name, as: c.name, start: pl.start, speed: pl.speed, blend: pl.blend, mode: 'merge', in_place: pl.inPlace, carry_position: !pl.inPlace });
     else applyCustom(name, pl, c);
   }
+  holdStartBones(name, c, startBonesOf(name)); // the pose the previous scene ended in comes first
   c.duration = Math.max(c.duration, sol.end);
 }
 function writeEmotions(name, sol, warnings) {
