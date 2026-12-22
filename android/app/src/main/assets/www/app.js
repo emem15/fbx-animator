@@ -941,10 +941,26 @@ function sceneObjects() {
       transform: rj ? rj.at : rst ? { p: rst.p, q: rst.q, s: rst.s } : { p: o.position.toArray(), q: o.quaternion.toArray(), s: o.scale.toArray() },
       rig: rj && rg ? { joints: rj.joints, armature: rg.armature, bones: Object.fromEntries(rg.bones.map((b) => [b.standard, b.node])) } : null,
       carrier: rj && rg && rest.get(rg.armature) ? { p: rest.get(rg.armature).p, q: rest.get(rg.armature).q, s: rest.get(rg.armature).s } : null, // where the skeleton starts this scene (a rigged body follows its bones)
+      pose: rg ? bonePose(rg.armature) : null, // rest pose of every bone: the origin all animations of this character start from
       physics: scn.physics[o.name] || null,
     });
   }
   return out;
+}
+/** Rest (bind) pose of the armature and every bone under it: { nodeName: [p, q, s] } in local space. */
+function bonePose(armName) {
+  const a = nodes.get(armName); if (!a) return null; const out = {};
+  a.traverse((n) => { const r = rest.get(n.name) || { p: n.position.toArray(), q: n.quaternion.toArray(), s: n.scale.toArray() }; out[n.name] = [r.p.map((x) => +x.toFixed(6)), r.q.map((x) => +x.toFixed(7)), r.s.map((x) => +x.toFixed(6))]; });
+  return out;
+}
+/** Put the bones at a stored rest pose (world.json). The armature node itself is skipped: where the character stands is the scene's business. */
+function applyBonePose(armName, pose) {
+  if (!pose) return 0; let n = 0;
+  for (const [name, v] of Object.entries(pose)) {
+    if (name === armName) continue; const o = nodes.get(name); if (!o || !Array.isArray(v) || v.length < 3) continue;
+    o.position.fromArray(v[0]); o.quaternion.fromArray(v[1]); o.scale.fromArray(v[2]); rest.set(name, { p: v[0].slice(), q: v[1].slice(), s: v[2].slice() }); n++;
+  }
+  if (n) root.updateMatrixWorld(true); return n;
 }
 /** What a scene file stores about an object: only where it starts and its physics. What the object IS (asset, node names, rig) lives in world.json. */
 const slimObjects = () => sceneObjects().map((o) => ({ name: o.name, kind: o.kind, transform: o.transform, carrier: o.carrier, physics: o.physics }));
@@ -963,7 +979,11 @@ function saveWorld(info) {
   if (!proj || !root.children.length) return 0;
   const cur = sceneObjects(); let w = readWorld(); const have = new Set(((w && w.objects) || []).map((o) => o.name));
   if (!w || !(w.fixed || proj.scenes.length)) w = { format: 'fbx-animator-world/1', fixed: proj.scenes.length > 0, name: null, duration: 0, settings: sceneSettings(), camera: camRaw, objects: cur, physics: { world: scn.world } };
-  else { const add = cur.filter((o) => !have.has(o.name)); if (!add.length) return 0; w.objects.push(...add); if (info) info.added = add.map((o) => o.name); }
+  else {
+    const add = cur.filter((o) => !have.has(o.name)); let fill = 0; // a world file from before bone poses were stored gets them added once (the bones are still at their rest pose)
+    for (const b of w.objects) if (b.rig && !b.pose) { const c = cur.find((x) => x.name === b.name); if (c && c.pose) { b.pose = c.pose; fill++; } }
+    if (!add.length && !fill) return 0; w.objects.push(...add); if (info) { if (add.length) info.added = add.map((o) => o.name); if (fill) info.bone_poses_added = fill; }
+  }
   proj.world = w; return writeIf(WORLD_REL, w) ? 1 : 0;
 }
 const audioEnd = () => scn.audio.reduce((m, c) => Math.max(m, cueEnd(c)), 0);
@@ -1241,6 +1261,7 @@ async function restoreScene(name, { inPlace = false } = {}) { // inPlace: the ob
         const rig = rec && rec.rig;
         if (rig && Array.isArray(rig.joints) && rig.joints.length && !hasRig(o)) createArmature(o.name, rig.joints, rig);
         else if (d && Array.isArray(d.rig) && d.rig.length && !hasRig(o)) createArmature(o.name, d.rig);
+        if (rec && rec.pose && carrierInfo(o.name)) applyBonePose(carrierInfo(o.name).node, rec.pose); // bones start from the pose saved in world.json
         if (rec && rec.carrier && carrierInfo(o.name)) { const a = nodes.get(carrierInfo(o.name).node); a.position.fromArray(rec.carrier.p); a.quaternion.fromArray(rec.carrier.q); a.scale.fromArray(rec.carrier.s); rest.set(a.name, { p: rec.carrier.p.slice(), q: rec.carrier.q.slice(), s: rec.carrier.s.slice() }); a.updateMatrixWorld(true); } // where the skeleton starts this scene
         else if (inPlace && rec && carrierInfo(o.name)) { const a = nodes.get(carrierInfo(o.name).node); a.position.set(0, 0, 0); a.quaternion.set(0, 0, 0, 1); a.scale.set(1, 1, 1); rest.set(a.name, { p: [0, 0, 0], q: [0, 0, 0, 1], s: [1, 1, 1] }); a.updateMatrixWorld(true); } // a scene saved without a skeleton position starts at the rigged spot
         if (rec && rec.physics) { scn.physics[o.name] = rec.physics; if (rec.physics.collider === false || rec.physics.margin != null) { try { buildShell(o); } catch { /* shell is optional */ } } }
@@ -2705,7 +2726,7 @@ const commands = {
     const info = {}; proj.last.delete(WORLD_REL); saveWorld(info);
     const w = readWorld(); const objs = (w && w.objects) || [];
     const fixed = proj.scenes.length > 0;
-    return { saved: WORLD_REL, objects: objs.length, characters: objs.filter((o) => o.kind === 'character').map((o) => o.name), rigged: objs.filter((o) => o.rig).length, ...(info.added ? { added_to_world: info.added } : {}), next: fixed ? 'The world file is FIXED now that scenes exist: only new objects are appended, nothing in it moves. Scenes only say where objects move, and hide what they do not use.' : 'Call begin_scene with the first scene name. From then on world.json stays fixed; scenes only move, animate and hide its objects.' };
+    return { saved: WORLD_REL, objects: objs.length, characters: objs.filter((o) => o.kind === 'character').map((o) => o.name), rigged: objs.filter((o) => o.rig).length, bone_poses_saved: objs.filter((o) => o.pose).length, ...(info.added ? { added_to_world: info.added } : {}), next: fixed ? 'The world file is FIXED now that scenes exist: only new objects are appended, nothing in it moves. Scenes only say where objects move, and hide what they do not use.' : 'Call begin_scene with the first scene name. From then on world.json stays fixed; scenes only move, animate and hide its objects.' };
   },
   get_scene_state: () => ({ scene: proj ? proj.group : null, ...worldReport(200) }),
   open_scene: (a) => openScene(a.name),

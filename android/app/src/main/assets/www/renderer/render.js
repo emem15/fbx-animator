@@ -45,6 +45,7 @@ async function buildScene(meta) {
     root.add(obj); obj.updateMatrixWorld(true);
     if (o.rig && o.rig.joints && o.rig.joints.length) {
       buildArmature({ obj, root, joints: o.rig.joints, armatureName: o.rig.armature, boneName: (std) => o.rig.bones[std] || `${o.name}__${std}` });
+      if (o.pose) for (const [pn, v] of Object.entries(o.pose)) { if (pn === o.rig.armature) continue; const bn = root.getObjectByName(pn); if (bn && Array.isArray(v) && v.length >= 3) { bn.position.fromArray(v[0]); bn.quaternion.fromArray(v[1]); bn.scale.fromArray(v[2]); } } // bone rest pose from world.json
       if (o.carrier) { const a = root.getObjectByName(o.rig.armature); if (a) { a.position.fromArray(o.carrier.p); a.quaternion.fromArray(o.carrier.q); a.scale.fromArray(o.carrier.s); a.updateMatrixWorld(true); } } // where this scene starts the skeleton (a rigged body follows its bones); keys take over from there
     }
   }

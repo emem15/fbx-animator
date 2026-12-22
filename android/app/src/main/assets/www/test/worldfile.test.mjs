@@ -34,3 +34,13 @@ assert.equal(m[0].transform.p[0], 0, 'an absent object keeps its world position'
 // older scene files with full records still work
 const legacy = A.mergeRecs([rec('Old', 1)], []); assert.equal(legacy.length, 1); assert.equal(legacy[0].asset, 'Old.fbx');
 console.log('world file tests passed');
+// bone rest poses: an older world file without them gets them once; stored ones are never overwritten
+{
+  proj.scenes = ['S01']; A.readWorld().objects.push({ name: 'Teddy', asset: 'Teddy.fbx', kind: 'character', rig: { joints: [] }, transform: { p: [0, 0, 0] } });
+  const pose1 = { Teddy__Armature: [[0, 0, 0], [0, 0, 0, 1], [1, 1, 1]], hips: [[0, 1, 0], [0, 0, 0, 1], [1, 1, 1]] };
+  cur = [{ ...rec('Teddy', 0), rig: { joints: [] }, pose: pose1 }]; const i2 = {};
+  assert.equal(A.saveWorld(i2), 1); assert.equal(i2.bone_poses_added, 1); assert.deepEqual(A.readWorld().objects.find((o) => o.name === 'Teddy').pose, pose1);
+  cur = [{ ...rec('Teddy', 0), rig: { joints: [] }, pose: { hips: [[9, 9, 9], [0, 0, 0, 1], [1, 1, 1]] } }];
+  assert.equal(A.saveWorld(), 0); assert.deepEqual(A.readWorld().objects.find((o) => o.name === 'Teddy').pose.hips[0], [0, 1, 0], 'stored bone pose is not overwritten');
+}
+console.log('bone pose tests passed');
